@@ -8,6 +8,7 @@ use crate::forge::traits::{
 };
 use crate::model::FileStatus;
 use crate::vcs::git::raw::FileMetadata;
+use crate::vcs::split_commit_message;
 
 /// Machine-readable entry from the pull-request files REST endpoint.
 #[derive(Debug, Deserialize)]
@@ -22,6 +23,17 @@ pub struct GhPullRequestFile {
 pub struct GhCompare {
     #[serde(default)]
     pub files: Vec<GhPullRequestFile>,
+    /// Three-dot merge base of the two compared revisions. Read by
+    /// `resolve_diff_base_sha`; absent from responses that predate it or when
+    /// GitHub omits it, hence `Option`.
+    #[serde(default)]
+    pub merge_base_commit: Option<GhComparisonCommit>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct GhComparisonCommit {
+    #[serde(default)]
+    pub sha: String,
 }
 
 impl GhPullRequestFile {
@@ -106,6 +118,7 @@ impl GhPullRequestSummary {
             head_ref_name: self.head_ref_name,
             base_ref_name: self.base_ref_name,
             updated_at: self.updated_at,
+            last_commit_at: None,
             url: self.url,
             state: self.state,
             is_draft: self.is_draft,
@@ -206,7 +219,8 @@ pub struct GhCommitAuthor {
 
 impl GhPrCommit {
     pub fn into_pull_request_commit(self) -> PullRequestCommit {
-        let summary = self.commit.message.lines().next().unwrap_or("").to_string();
+        let (subject, body) = split_commit_message(&self.commit.message);
+        let summary = subject.to_string();
         let (author, timestamp) = match self.commit.author {
             Some(a) => (
                 a.name.or(a.email).unwrap_or_else(|| "unknown".to_string()),
@@ -219,6 +233,7 @@ impl GhPrCommit {
             oid: self.sha,
             short_oid,
             summary,
+            body,
             author,
             timestamp,
         }
@@ -239,6 +254,27 @@ fn require_field(value: &str, field: &str) -> Result<()> {
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn should_read_commit_body_from_the_nested_message() {
+        // given
+        let json = r#"{
+            "sha": "abcdef1234567890",
+            "commit": {
+                "message": "Fix the parser\n\nKeep blank lines in the body.\n\nAdd coverage.\n",
+                "author": { "name": "Alice", "date": "2026-01-01T00:00:00Z" }
+            }
+        }"#;
+        let commit: GhPrCommit = serde_json::from_str(json).unwrap();
+        // when
+        let converted = commit.into_pull_request_commit();
+        // then
+        assert_eq!(converted.summary, "Fix the parser");
+        assert_eq!(
+            converted.body.as_deref(),
+            Some("Keep blank lines in the body.\n\nAdd coverage.")
+        );
+    }
 
     #[test]
     fn file_metadata_uses_json_paths_verbatim() {

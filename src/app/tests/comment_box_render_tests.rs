@@ -21,6 +21,8 @@ const LINE_TWO_MARKER: &str = "zq_line_two_marker";
 
 fn context_line(lineno: u32, content: &str) -> DiffLine {
     DiffLine {
+        raw_content: None,
+        stage: None,
         origin: LineOrigin::Context,
         content: content.to_string(),
         old_lineno: Some(lineno),
@@ -186,6 +188,7 @@ fn export_keeps_a_comment_as_raw_markdown() {
         &app.export,
         &[],
         None,
+        &app.export_diff(),
     )
     .expect("export");
 

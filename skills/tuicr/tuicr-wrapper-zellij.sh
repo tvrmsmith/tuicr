@@ -148,7 +148,9 @@ launch_tuicr_pane() {
 
   # FIFO for blocking until tuicr exits (zellij has no wait-for primitive)
   local fifo
-  fifo=$(mktemp -u "/tmp/tuicr-fifo.XXXXXX")
+  fifo=$(mktemp -u "${TMPDIR:-/tmp}/tuicr-fifo.XXXXXX")
+  local quoted_fifo
+  printf -v quoted_fifo '%q' "$fifo"
   mkfifo "$fifo"
 
   # Optional --stdout capture
@@ -157,8 +159,10 @@ launch_tuicr_pane() {
   local use_stdout=false
 
   if tuicr_stdout_supported; then
-    output_file=$(mktemp /tmp/tuicr-output.XXXXXX)
-    tuicr_cmd="$tuicr_cmd --stdout > '$output_file'"
+    output_file=$(mktemp "${TMPDIR:-/tmp}/tuicr-output.XXXXXX")
+    local quoted_output
+    printf -v quoted_output '%q' "$output_file"
+    tuicr_cmd="$tuicr_cmd --stdout > $quoted_output"
     use_stdout=true
     log_info "Using --stdout mode (output will be captured)"
   else
@@ -194,7 +198,7 @@ launch_tuicr_pane() {
   # The FIFO carries tuicr's exit status, not just the fact that it exited:
   # --close-on-exit takes the pane down with it, so this is the only channel
   # left for the status, and the caller gets a silent 0 without it.
-  zellij_args+=(-- bash -c "$tuicr_cmd; echo \$? > '$fifo'")
+  zellij_args+=(-- bash -c "$tuicr_cmd; echo \$? > $quoted_fifo")
 
   "$ZELLIJ_BIN" run\
     "${zellij_args[@]}"
@@ -262,12 +266,9 @@ main() {
     exit 1
   fi
 
-  # Check if tuicr is already running
-  if check_tuicr_running "$target_dir"; then
-    log_warn "tuicr is already running"
-    log_info "Switch to its pane with Alt-arrow keys (default zellij binding)"
-    exit 0
-  fi
+  # Wait for a tuicr that is already open on this repo, or this launch would
+  # end with exit 0 and no review
+  tuicr_wait_for_running check_tuicr_running "$target_dir"
 
   # Launch tuicr in a split pane
   launch_tuicr_pane "$target_dir" "${TUICR_PASSTHROUGH_ARGS[@]+"${TUICR_PASSTHROUGH_ARGS[@]}"}"

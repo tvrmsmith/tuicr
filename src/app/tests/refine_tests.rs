@@ -1138,7 +1138,7 @@ fn a_load_that_finds_no_changes_leaves_nothing_armed_for_the_next_reshuffle() {
         .cloned()
         .collect();
 
-    app.load_staged_and_unstaged_selection()
+    app.load_staged_and_unstaged_selection(false)
         .expect("an empty working tree is a message, not an error");
 
     // The branch under test is the one that returns before any reorder, so the
@@ -1174,7 +1174,7 @@ fn a_load_that_finds_no_changes_leaves_nothing_armed_for_the_next_reshuffle() {
 fn picking_the_working_tree_arms_the_load_that_answers_it() {
     let mut app = app_serving(&["src/auth/login.rs", "src/auth/token.rs"]);
 
-    app.load_staged_and_unstaged_selection()
+    app.load_staged_and_unstaged_selection(false)
         .expect("the stub serves a working tree");
 
     assert!(

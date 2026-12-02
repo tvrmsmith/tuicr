@@ -340,7 +340,7 @@ impl App {
                     self.set_warning("That summary comment no longer exists");
                     return false;
                 };
-                target_file = Some((file_idx, path));
+                target_file = Some(file_idx);
                 SummaryAnnotationTarget::File {
                     file_idx,
                     comment_idx,
@@ -383,7 +383,7 @@ impl App {
                         })
                     })
                     .map(|hunk_idx| (file_idx, hunk_idx));
-                target_file = Some((file_idx, path));
+                target_file = Some(file_idx);
                 SummaryAnnotationTarget::Line {
                     file_idx,
                     line,
@@ -401,11 +401,11 @@ impl App {
         self.is_single_file_view = false;
         self.revealed_reviewed_file = None;
         self.revealed_reviewed_hunk = None;
-        if let Some((file_idx, path)) = &target_file {
-            self.diff_state.current_file_idx = *file_idx;
-            if self.session.is_file_reviewed(path) {
-                self.reveal_reviewed_file(*file_idx);
-            }
+        if let Some(file_idx) = target_file {
+            self.diff_state.current_file_idx = file_idx;
+            // Reveal whatever collapsed the target: a reviewed mark, a
+            // generated attribute, or a `Space` override.
+            self.reveal_file_if_collapsed(file_idx);
         }
         if let Some((file_idx, hunk_idx)) = target_hunk
             && self.is_hunk_reviewed(file_idx, hunk_idx)
@@ -551,18 +551,12 @@ impl App {
                 .files
                 .get(&path)
                 .and_then(|review| review.line_comments.get(&line))
-                .and_then(|comments| {
-                    let mut side_idx = 0;
-                    for c in comments {
-                        if c.side.unwrap_or(LineSide::New) == side {
-                            if side_idx == index {
-                                return Some(c);
-                            }
-                            side_idx += 1;
-                        }
-                    }
-                    None
-                })
+                // The annotation carries an index into the line's comments,
+                // the same one every other lookup uses. Counting per side
+                // again here answers about a different comment as soon as a
+                // line holds comments on both sides.
+                .and_then(|comments| comments.get(index))
+                .filter(|c| c.side.unwrap_or(LineSide::New) == side)
                 .is_some_and(|c| c.is_locked()),
         }
     }
@@ -750,7 +744,30 @@ impl App {
         let Some(location) = self.find_comment_at_cursor() else {
             return false;
         };
-        if !self.session.remove_comment(&location) {
+        self.delete_comment(&location)
+    }
+
+    /// Delete the selected draft by identity, even when its diff location is gone.
+    pub fn delete_selected_summary_comment(&mut self) -> bool {
+        let Some(comment_id) = self
+            .summary_state
+            .comment_ids
+            .get(self.summary_state.selected_comment)
+        else {
+            return false;
+        };
+        let Some(location) = self.session.find_comment_by_id(comment_id) else {
+            return false;
+        };
+        if !self.delete_comment(&location) {
+            return false;
+        }
+        self.summary_state.selection_needs_scroll = true;
+        true
+    }
+
+    fn delete_comment(&mut self, location: &CommentLocation) -> bool {
+        if !self.session.remove_comment(location) {
             return false;
         }
         let message = match location {
@@ -765,8 +782,22 @@ impl App {
     }
 
     pub fn clear_comments(&mut self, scope: ClearScope) {
+        let description_was_reviewed = self.session.pr_description_reviewed;
         let (cleared, unreviewed) = self.session.clear_comments(scope);
-        if cleared == 0 && unreviewed == 0 {
+        let description_unreviewed =
+            description_was_reviewed && !self.session.pr_description_reviewed;
+        // `:clear` starts the review over, so `Space` overrides and reveals go
+        // too, letting every file fall back to its reviewed/generated default.
+        let had_overrides = scope == ClearScope::CommentsAndReviewed
+            && (!self.collapse_override.is_empty() || self.revealed_reviewed_file.is_some());
+        if scope == ClearScope::CommentsAndReviewed {
+            self.collapse_override.clear();
+            self.revealed_reviewed_file = None;
+        }
+        if had_overrides && cleared == 0 && unreviewed == 0 && !description_unreviewed {
+            self.rebuild_annotations();
+        }
+        if cleared == 0 && unreviewed == 0 && !description_unreviewed {
             self.set_message("No comments to clear");
             return;
         }
@@ -774,6 +805,7 @@ impl App {
         self.dirty = true;
         self.rebuild_annotations();
         let msg = match (cleared, unreviewed) {
+            (0, 0) => "Unreviewed the PR description".to_string(),
             (0, n) => format!("Unreviewed {n} files"),
             (c, 0) => format!("Cleared {c} comments"),
             (c, n) => format!("Cleared {c} comments, unreviewed {n} files"),
@@ -876,6 +908,9 @@ impl App {
     /// line (vim `A` / the default non-vim behavior); otherwise at its start
     /// (vim `i`). Returns true if a comment was found and edit mode entered.
     pub fn enter_edit_mode(&mut self, cursor_at_end: bool) -> bool {
+        if self.cursor_on_locked_comment() {
+            return false;
+        }
         let location = self.find_comment_at_cursor();
         // First annotation row of the comment under the cursor, so we can place
         // the text cursor on the line the diff cursor is actually pointing at.
@@ -950,6 +985,16 @@ impl App {
     }
 
     pub fn enter_comment_mode(&mut self, file_level: bool, line: Option<(u32, LineSide)>) {
+        // The comment box and the saved comment both render in the file body,
+        // so a comment started on a collapsed file's header opens that file.
+        if let Some(file_idx) = self
+            .line_annotations
+            .get(self.diff_state.cursor_line)
+            .and_then(annotation_file_idx)
+            && self.reveal_file_if_collapsed(file_idx)
+        {
+            self.rebuild_annotations();
+        }
         self.input_mode = InputMode::Comment;
         if self.diff_view_mode != DiffViewMode::SideBySide {
             self.diff_state.scroll_x = 0;
@@ -979,12 +1024,26 @@ impl App {
         self.input_mode = InputMode::Normal;
         self.comment_buffer.clear();
         self.comment_cursor = 0;
+        self.comment_preferred_column = None;
         self.comment_vim_editor = None;
         self.comment_vim_command = None;
         self.comment_vim_pending = CommentVimPending::None;
         self.comment_is_review_level = false;
         self.editing_comment_id = None;
         self.comment_line_range = None;
+    }
+
+    /// True when the comment with this id has already been written to the forge.
+    fn comment_is_locked(&self, id: &str) -> bool {
+        self.session
+            .review_comments
+            .iter()
+            .chain(self.session.files.values().flat_map(|f| {
+                f.file_comments
+                    .iter()
+                    .chain(f.line_comments.values().flatten())
+            }))
+            .any(|c| c.id == id && c.is_locked())
     }
 
     pub fn save_comment(&mut self) {
@@ -999,46 +1058,45 @@ impl App {
         let mut autosave_error = None;
 
         // Check if we're editing an existing comment
-        if let Some(editing_id) = &self.editing_comment_id {
-            if let Some(comment) = self
-                .session
+        if let Some(editing_id) = self.editing_comment_id.clone() {
+            if self.comment_is_locked(&editing_id) {
+                // Keep the mode and buffer so the typed text is not lost.
+                self.set_warning("Comment was submitted and is now read-only");
+                return;
+            }
+            let comment_type = self.comment_type.clone();
+            // The comment is found by its own location, not the cursor's file.
+            let session = &mut self.session;
+            if let Some(comment) = session
                 .review_comments
                 .iter_mut()
-                .find(|c| &c.id == editing_id)
+                .find(|c| c.id == editing_id)
             {
-                comment.apply_edit(content.clone(), self.comment_type.clone());
+                comment.apply_edit(content.clone(), comment_type);
                 message = "Review comment updated".to_string();
-            } else if let Some(path) = self.current_file_path().cloned()
-                && let Some(review) = self.session.get_file_mut(&path)
+            } else if let Some(comment) = session
+                .files
+                .values_mut()
+                .flat_map(|r| r.file_comments.iter_mut())
+                .find(|c| c.id == editing_id)
             {
-                if let Some(comment) = review
-                    .file_comments
-                    .iter_mut()
-                    .find(|c| &c.id == editing_id)
-                {
-                    comment.apply_edit(content.clone(), self.comment_type.clone());
-                    message = "Comment updated".to_string();
-                } else {
-                    // If not found in file comments, search in line comments
-                    let mut found_comment = None;
-                    for comments in review.line_comments.values_mut() {
-                        if let Some(comment) = comments.iter_mut().find(|c| &c.id == editing_id) {
-                            found_comment = Some(comment);
-                            break;
-                        }
-                    }
-
-                    if let Some(comment) = found_comment {
-                        comment.apply_edit(content.clone(), self.comment_type.clone());
-                        message = if let Some((line, _)) = self.comment_line {
-                            format!("Comment on line {line} updated")
-                        } else {
-                            "Comment updated".to_string()
-                        };
-                    } else {
-                        message = "Error: Comment to edit not found".to_string();
-                    }
-                }
+                comment.apply_edit(content.clone(), comment_type);
+                message = "Comment updated".to_string();
+            } else if let Some((line, comment)) = session
+                .files
+                .values_mut()
+                .flat_map(|r| r.line_comments.iter_mut())
+                .find_map(|(line, comments)| {
+                    comments
+                        .iter_mut()
+                        .find(|c| c.id == editing_id)
+                        .map(|c| (*line, c))
+                })
+            {
+                comment.apply_edit(content.clone(), comment_type);
+                message = format!("Comment on line {line} updated");
+            } else {
+                message = "Error: Comment to edit not found".to_string();
             }
         } else if self.comment_is_review_level {
             let request = AddCommentRequest {
@@ -1054,6 +1112,7 @@ impl App {
                 Err(e) => format!("Error: Could not save comment: {e}"),
             };
         } else if let Some(path) = self.current_file_path().cloned() {
+            let commit_id = self.commit_id_for_new_comment_on(&path);
             let (target, success_message) = if self.comment_is_file_level {
                 (
                     CommentTarget::File { path },
@@ -1084,7 +1143,7 @@ impl App {
                 comment_type: self.comment_type.clone(),
                 author: self.username.clone(),
                 in_reply_to: None,
-                commit_id: self.commit_id_for_new_comment(),
+                commit_id,
             };
             message = match add_comment_to_session(&mut self.session, request) {
                 Ok(_) => success_message,

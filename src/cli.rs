@@ -24,15 +24,20 @@ pub struct CliArgs {
     pub working_tree: bool,
     /// Filter diff to a specific file or directory path.
     pub path_filter: Option<String>,
-    /// Open a single file or directory for annotation (no VCS required).
-    pub file_path: Option<String>,
+    /// Open a file or directory, or include draft files in a Git revision review.
+    pub file_paths: Vec<String>,
     /// Whole-repo annotation mode.
     pub all_files: bool,
     /// Review the plain directory tree instead of the grouped sidebar.
     pub no_grouping: bool,
+    pub stdin: bool,
+    /// Source line (new side) to put the cursor on at startup.
+    pub start_line: Option<u32>,
     /// Direct PR target from `tuicr pr <target>`.
     pub pr_target: Option<String>,
-    /// Override the GitHub repo used for PR operations.
+    /// `tuicr pr` without a target: review the PR for the current branch.
+    pub pr_current_branch: bool,
+    /// Override the forge repo used for PR operations.
     pub repo_url: Option<String>,
     /// Use a named VCS remote for PR operations.
     pub remote: Option<String>,
@@ -48,7 +53,7 @@ pub struct CliArgs {
 #[command(
     name = "tuicr",
     version,
-    about = "A code review TUI with vim keybindings. Export to GitHub or clipboard.",
+    about = "A code review TUI with vim keybindings. Submit to GitHub, GitLab, Gitea, Bitbucket, Azure DevOps, or Gerrit, or export to the clipboard.",
     after_help = "Press ? in the application for keybinding help.",
     disable_help_subcommand = true
 )]
@@ -87,7 +92,7 @@ struct TuiOptions {
         long = "path",
         value_name = "PATH",
         value_parser = non_empty_path,
-        conflicts_with_all = ["file_path", "all_files"],
+        conflicts_with_all = ["file_paths", "all_files"],
     )]
     path_filter: Option<String>,
 
@@ -97,31 +102,43 @@ struct TuiOptions {
         short = 'w',
         long = "working-tree",
         action = ArgAction::SetTrue,
-        conflicts_with_all = ["file_path", "all_files"],
+        conflicts_with_all = ["file_paths", "all_files"],
     )]
     working_tree: bool,
 
-    /// Open a file or directory for annotation (no VCS required).
+    /// Annotate a file or directory. With a Git -r range, add untracked files (repeatable).
     #[arg(
         long = "file",
         value_name = "PATH",
         value_parser = non_empty_path,
-        conflicts_with_all = ["path_filter", "revisions", "working_tree", "all_files"],
+        conflicts_with_all = ["path_filter", "working_tree", "all_files"],
     )]
-    file_path: Option<String>,
+    file_paths: Vec<String>,
+
+    /// Start with the cursor on this line of the file (new side). Requires
+    /// --file or --path; with several files, applies to the first.
+    #[arg(long = "line", value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
+    start_line: Option<u32>,
 
     /// Review every tracked file in the cwd's git repo.
     #[arg(
         short = 'A',
         long = "all-files",
         action = ArgAction::SetTrue,
-        conflicts_with_all = ["path_filter", "revisions", "working_tree", "file_path"],
+        conflicts_with_all = ["path_filter", "revisions", "working_tree", "file_paths"],
     )]
     all_files: bool,
 
     /// Review the plain directory tree instead of grouping the changeset.
     #[arg(long = "no-grouping", action = ArgAction::SetTrue)]
     no_grouping: bool,
+    /// Read a unified diff from stdin (for use as `pager.diff`).
+    #[arg(
+        long = "stdin",
+        action = ArgAction::SetTrue,
+        conflicts_with_all = ["path_filter", "revisions", "working_tree", "file_paths", "all_files"],
+    )]
+    stdin: bool,
 
     /// Output to stdout instead of clipboard when exporting.
     #[arg(long = "stdout", action = ArgAction::SetTrue)]
@@ -131,8 +148,9 @@ struct TuiOptions {
     #[arg(long = "no-update-check", action = ArgAction::SetTrue)]
     no_update_check: bool,
 
-    /// Override the forge repo for PR operations. Accepts GitHub, GitLab, or
-    /// Azure DevOps URLs (HTTPS, SCP-style SSH, or ssh:// forms).
+    /// Override the forge repo for PR operations. Accepts GitHub, GitLab,
+    /// Gitea, Bitbucket, Azure DevOps, or Gerrit URLs (HTTPS, SCP-style SSH,
+    /// or ssh:// forms).
     #[arg(
         long = "repo-url",
         value_name = "URL",
@@ -154,7 +172,7 @@ struct TuiOptions {
 enum Subcmd {
     /// Open the interactive TUI.
     Tui(TuiCommand),
-    /// Review a GitHub pull request or GitLab merge request.
+    /// Review a pull request, merge request, or Gerrit change.
     #[command(visible_alias = "mr")]
     Pr(PrCommand),
     /// Inspect or update persisted review sessions.
@@ -183,15 +201,16 @@ struct TuiCommand {
 
 #[derive(Subcommand, Debug, Clone)]
 enum TuiSubcmd {
-    /// Review a GitHub pull request or GitLab merge request in the TUI.
+    /// Review a pull request, merge request, or Gerrit change in the TUI.
     #[command(visible_alias = "mr")]
     Pr(PrCommand),
 }
 
 #[derive(Args, Debug, Clone, Default)]
 struct PrCommand {
-    /// PR target: <number>, <owner/repo#N>, or a PR URL.
-    target: String,
+    /// PR target: <number>, <owner/repo#N>, or a PR URL. Defaults to the PR
+    /// for the current branch.
+    target: Option<String>,
 
     #[command(flatten)]
     options: TuiOptions,
@@ -347,8 +366,7 @@ pub enum LineSideArg {
 
 impl From<Cli> for CliArgs {
     fn from(cli: Cli) -> Self {
-        let (options, pr_target, review_command, update_version, update_command) = match cli.command
-        {
+        let (options, pr, review_command, update_version, update_command) = match cli.command {
             Some(Subcmd::Tui(command)) => match command.command {
                 Some(TuiSubcmd::Pr(pr)) => (
                     cli.tui_options.merge(command.options).merge(pr.options),
@@ -386,10 +404,13 @@ impl From<Cli> for CliArgs {
             revisions: options.revisions,
             working_tree: options.working_tree,
             path_filter: options.path_filter,
-            file_path: options.file_path,
+            file_paths: options.file_paths,
             all_files: options.all_files,
             no_grouping: options.no_grouping,
-            pr_target,
+            stdin: options.stdin,
+            start_line: options.start_line,
+            pr_current_branch: matches!(pr, Some(None)),
+            pr_target: pr.flatten(),
             repo_url: options.repo_url,
             remote: options.remote,
             review_command,
@@ -408,25 +429,38 @@ impl TuiOptions {
             || self.revisions.is_some()
             || self.working_tree
             || self.path_filter.is_some()
-            || self.file_path.is_some()
+            || !self.file_paths.is_empty()
+            || self.start_line.is_some()
             || self.all_files
             || self.no_grouping
+            || self.stdin
             || self.repo_url.is_some()
             || self.remote.is_some()
     }
 
-    fn merge(self, later: TuiOptions) -> Self {
+    fn merge(mut self, later: TuiOptions) -> Self {
+        let revisions = later.revisions.or(self.revisions);
+        let file_paths = if revisions.is_some() {
+            self.file_paths.extend(later.file_paths);
+            self.file_paths
+        } else if later.file_paths.is_empty() {
+            self.file_paths
+        } else {
+            later.file_paths
+        };
         Self {
             theme: later.theme.or(self.theme),
             appearance: later.appearance.or(self.appearance),
             stdout: self.stdout || later.stdout,
             no_update_check: self.no_update_check || later.no_update_check,
-            revisions: later.revisions.or(self.revisions),
+            revisions,
             working_tree: self.working_tree || later.working_tree,
             path_filter: later.path_filter.or(self.path_filter),
-            file_path: later.file_path.or(self.file_path),
+            file_paths,
+            start_line: later.start_line.or(self.start_line),
             all_files: self.all_files || later.all_files,
             no_grouping: self.no_grouping || later.no_grouping,
+            stdin: self.stdin || later.stdin,
             repo_url: later.repo_url.or(self.repo_url),
             remote: later.remote.or(self.remote),
         }
@@ -447,6 +481,62 @@ impl Cli {
             )),
             _ => {
                 let args: CliArgs = self.into();
+                let pr_mode = args.pr_target.is_some() || args.pr_current_branch;
+                if args.start_line.is_some() && pr_mode {
+                    return Err(clap::Error::raw(
+                        clap::error::ErrorKind::ArgumentConflict,
+                        "--line cannot be used with `tuicr pr`\n",
+                    ));
+                }
+                if pr_mode {
+                    for (flag, given) in [
+                        ("--revisions", args.revisions.is_some()),
+                        ("--working-tree", args.working_tree),
+                        ("--path", args.path_filter.is_some()),
+                        ("--file", !args.file_paths.is_empty()),
+                        ("--all-files", args.all_files),
+                        ("--stdin", args.stdin),
+                    ] {
+                        if given {
+                            return Err(clap::Error::raw(
+                                clap::error::ErrorKind::ArgumentConflict,
+                                format!("{flag} cannot be used with `tuicr pr`\n"),
+                            ));
+                        }
+                    }
+                }
+                // clap only checks conflicts within one command level, and
+                // the root, `tui` and `pr` levels are merged afterwards.
+                let has_files = !args.file_paths.is_empty();
+                let has_other_scope = args.working_tree || args.path_filter.is_some();
+                if args.stdin
+                    && (args.revisions.is_some() || has_other_scope || has_files || args.all_files)
+                {
+                    return Err(clap::Error::raw(
+                        clap::error::ErrorKind::ArgumentConflict,
+                        "--file, --all-files, --stdin and the diff scope flags (--revisions, --working-tree, --path) cannot be combined\n",
+                    ));
+                }
+                if args.all_files && (args.revisions.is_some() || has_other_scope || has_files)
+                    || has_files && has_other_scope
+                {
+                    return Err(clap::Error::raw(
+                        clap::error::ErrorKind::ArgumentConflict,
+                        "These review scope flags cannot be combined. Use --all-files on its own or pair --file with --revisions\n",
+                    ));
+                }
+                if args.file_paths.len() > 1 && args.revisions.is_none() {
+                    return Err(clap::Error::raw(
+                        clap::error::ErrorKind::ArgumentConflict,
+                        "Repeated --file requires --revisions\n",
+                    ));
+                }
+                if args.start_line.is_some() && !has_files && args.path_filter.is_none() {
+                    return Err(clap::Error::raw(
+                        clap::error::ErrorKind::MissingRequiredArgument,
+                        "--line requires --file or --path\n",
+                    ));
+                }
                 if args.remote.is_some() && args.repo_url.is_some() {
                     return Err(clap::Error::raw(
                         clap::error::ErrorKind::ArgumentConflict,
@@ -541,6 +631,188 @@ mod tests {
 
     fn parse_for_test(args: &[&str]) -> Result<CliArgs, clap::Error> {
         Cli::try_parse_from(args).and_then(Cli::try_into_args)
+    }
+
+    #[test]
+    fn help_text_names_every_supported_forge() {
+        use clap::CommandFactory;
+        let cmd = Cli::command();
+        let root_about = cmd.get_about().expect("root about").to_string();
+        let pr = cmd.find_subcommand("pr").expect("pr subcommand");
+        let pr_about = pr.get_about().expect("pr about").to_string();
+        let repo_url_help = pr
+            .get_arguments()
+            .find(|arg| arg.get_long() == Some("repo-url"))
+            .and_then(|arg| arg.get_help())
+            .expect("pr --repo-url help")
+            .to_string();
+        for forge in [
+            "GitHub",
+            "GitLab",
+            "Gitea",
+            "Bitbucket",
+            "Azure DevOps",
+            "Gerrit",
+        ] {
+            assert!(
+                root_about.contains(forge),
+                "root about omits {forge}: {root_about}"
+            );
+            assert!(
+                repo_url_help.contains(forge),
+                "pr --repo-url help omits {forge}: {repo_url_help}"
+            );
+        }
+        // The pr summary names review kinds rather than forges; it must not
+        // regress to a GitHub/GitLab-only description.
+        assert!(
+            !pr_about.contains("GitHub") && pr_about.contains("Gerrit"),
+            "pr about is forge-specific: {pr_about}"
+        );
+    }
+
+    #[test]
+    fn should_parse_line_with_file() {
+        let parsed = parse_for_test(&["tuicr", "--file", "README.md", "--line", "42"])
+            .expect("parse should succeed");
+        assert_eq!(parsed.file_paths, ["README.md"]);
+        assert_eq!(parsed.start_line, Some(42));
+    }
+
+    #[test]
+    fn should_collect_revision_drafts_across_command_levels() {
+        let parsed = parse_for_test(&[
+            "tuicr",
+            "--file",
+            ".drafts/description.md",
+            "tui",
+            "-r",
+            "main..HEAD",
+            "--file",
+            "notes.md",
+            "--file",
+            "checklist.md",
+        ])
+        .expect("revision review accepts multiple draft paths");
+        assert_eq!(parsed.revisions.as_deref(), Some("main..HEAD"));
+        assert_eq!(
+            parsed.file_paths,
+            [".drafts/description.md", "notes.md", "checklist.md"]
+        );
+    }
+
+    #[test]
+    fn should_preserve_standalone_file_option_across_command_levels() {
+        let parsed = parse_for_test(&["tuicr", "--file", "first.md", "tui", "--file", "second.md"])
+            .expect("the later standalone file wins");
+        assert_eq!(parsed.file_paths, ["second.md"]);
+
+        let err = parse_for_test(&["tuicr", "--file", "one.md", "--file", "two.md"])
+            .expect_err("repeatable files require a revision");
+        assert_eq!(err.kind(), ErrorKind::ArgumentConflict);
+    }
+
+    #[test]
+    fn should_parse_line_with_path_filter() {
+        let parsed = parse_for_test(&["tuicr", "-w", "-p", "src/cli.rs", "--line", "7"])
+            .expect("parse should succeed");
+        assert_eq!(parsed.path_filter.as_deref(), Some("src/cli.rs"));
+        assert_eq!(parsed.start_line, Some(7));
+    }
+
+    #[test]
+    fn should_parse_line_after_tui_subcommand() {
+        let parsed = parse_for_test(&["tuicr", "tui", "--file", "a.md", "--line", "3"])
+            .expect("parse should succeed");
+        assert_eq!(parsed.start_line, Some(3));
+    }
+
+    #[test]
+    fn should_reject_line_without_file_or_path() {
+        let err = parse_for_test(&["tuicr", "--line", "42"]).expect_err("parse should fail");
+        assert_eq!(err.kind(), ErrorKind::MissingRequiredArgument);
+        assert!(err.to_string().contains("--line requires --file or --path"));
+    }
+
+    #[test]
+    fn should_reject_line_with_pr_subcommand() {
+        for args in [
+            &["tuicr", "pr", "125", "-p", "src/cli.rs", "--line", "3"][..],
+            &[
+                "tuicr",
+                "tui",
+                "pr",
+                "125",
+                "-p",
+                "src/cli.rs",
+                "--line",
+                "3",
+            ][..],
+        ] {
+            let err = parse_for_test(args).expect_err("parse should fail");
+            assert_eq!(err.kind(), ErrorKind::ArgumentConflict);
+            assert!(
+                err.to_string()
+                    .contains("--line cannot be used with `tuicr pr`")
+            );
+        }
+    }
+
+    #[test]
+    fn should_reject_conflicting_flags_split_across_levels() {
+        for args in [
+            &["tuicr", "-A", "tui", "--file", "f.md"][..],
+            &["tuicr", "--file", "f.md", "tui", "--path", "src/"][..],
+            &["tuicr", "-r", "HEAD", "tui", "-A"][..],
+            &["tuicr", "-w", "tui", "--file", "f.md"][..],
+        ] {
+            let err = parse_for_test(args).expect_err("parse should fail");
+            assert_eq!(err.kind(), ErrorKind::ArgumentConflict, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn should_reject_local_only_flags_with_pr_subcommand() {
+        for args in [
+            &["tuicr", "pr", "125", "--file", "f.md"][..],
+            &["tuicr", "pr", "125", "-A"][..],
+            &["tuicr", "pr", "125", "-p", "src/"][..],
+            &["tuicr", "pr", "125", "-r", "HEAD~2..HEAD", "-w"][..],
+            &["tuicr", "-w", "pr", "125"][..],
+        ] {
+            let err = parse_for_test(args).expect_err("parse should fail");
+            assert_eq!(err.kind(), ErrorKind::ArgumentConflict, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn should_allow_revisions_with_working_tree() {
+        let parsed =
+            parse_for_test(&["tuicr", "-r", "HEAD~2..HEAD", "tui", "-w"]).expect("should parse");
+        assert!(parsed.working_tree);
+    }
+
+    #[test]
+    fn should_let_a_later_line_override_an_earlier_one() {
+        let parsed = parse_for_test(&[
+            "tuicr", "--line", "3", "tui", "--file", "a.md", "--line", "9",
+        ])
+        .expect("parse should succeed");
+        assert_eq!(parsed.start_line, Some(9));
+    }
+
+    #[test]
+    fn should_reject_line_zero() {
+        let err = parse_for_test(&["tuicr", "--file", "a.md", "--line", "0"])
+            .expect_err("parse should fail");
+        assert_eq!(err.kind(), ErrorKind::ValueValidation);
+    }
+
+    #[test]
+    fn should_reject_line_with_review_command() {
+        let err = parse_for_test(&["tuicr", "--line", "3", "review", "list"])
+            .expect_err("parse should fail");
+        assert_eq!(err.kind(), ErrorKind::ArgumentConflict);
     }
 
     #[test]
@@ -727,10 +999,11 @@ mod tests {
     }
 
     #[test]
-    fn should_reject_file_combined_with_revisions() {
-        let err = parse_for_test(&["tuicr", "--file", "f.md", "-r", "HEAD~1.."])
-            .expect_err("parse should fail");
-        assert_eq!(err.kind(), ErrorKind::ArgumentConflict);
+    fn should_allow_file_combined_with_revisions() {
+        let parsed = parse_for_test(&["tuicr", "--file", "f.md", "-r", "HEAD~1.."])
+            .expect("revision review accepts a draft");
+        assert_eq!(parsed.file_paths, ["f.md"]);
+        assert_eq!(parsed.revisions.as_deref(), Some("HEAD~1.."));
     }
 
     #[test]
@@ -881,9 +1154,37 @@ mod tests {
     }
 
     #[test]
-    fn should_error_when_pr_target_is_missing() {
-        let err = parse_for_test(&["tuicr", "pr"]).expect_err("parse should fail");
-        assert_eq!(err.kind(), ErrorKind::MissingRequiredArgument);
+    fn should_use_current_branch_when_pr_target_is_missing() {
+        for argv in [
+            &["tuicr", "pr"][..],
+            &["tuicr", "mr"],
+            &["tuicr", "tui", "pr"],
+            &["tuicr", "pr", "--theme", "dark"],
+        ] {
+            let parsed = parse_for_test(argv).expect("parse should succeed");
+            assert_eq!(parsed.pr_target, None, "{argv:?}");
+            assert!(parsed.pr_current_branch, "{argv:?}");
+        }
+    }
+
+    #[test]
+    fn should_not_use_current_branch_when_pr_target_is_given() {
+        let parsed = parse_for_test(&["tuicr", "pr", "125"]).expect("parse should succeed");
+        assert!(!parsed.pr_current_branch);
+        let parsed = parse_for_test(&["tuicr"]).expect("parse should succeed");
+        assert!(!parsed.pr_current_branch);
+    }
+
+    #[test]
+    fn should_reject_local_review_flags_with_current_branch_pr() {
+        for flag in [&["-w"][..], &["-r", "HEAD~1"], &["--file", "a.rs"], &["-A"]] {
+            let mut argv = vec!["tuicr", "pr"];
+            argv.extend_from_slice(flag);
+            let err = parse_for_test(&argv).expect_err("parse should fail");
+            assert_eq!(err.kind(), ErrorKind::ArgumentConflict, "{argv:?}");
+        }
+        let err = parse_for_test(&["tuicr", "pr", "--line", "3"]).expect_err("parse should fail");
+        assert_eq!(err.kind(), ErrorKind::ArgumentConflict);
     }
 
     #[test]
@@ -1289,5 +1590,18 @@ mod tests {
         ])
         .expect_err("parse should fail");
         assert_eq!(err.kind(), ErrorKind::MissingRequiredArgument);
+    }
+
+    #[test]
+    fn should_parse_stdin_flag() {
+        let parsed = parse_for_test(&["tuicr", "--stdin"]).expect("parse should succeed");
+        assert!(parsed.stdin);
+    }
+
+    #[test]
+    fn should_reject_stdin_combined_with_file() {
+        let err =
+            parse_for_test(&["tuicr", "--stdin", "--file", "x.rs"]).expect_err("parse should fail");
+        assert_eq!(err.kind(), ErrorKind::ArgumentConflict);
     }
 }

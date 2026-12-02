@@ -1,4 +1,6 @@
-use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+use std::time::{Duration, Instant};
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Position;
 
 use crate::app::grouping_feedback::{FeedbackField, GroupingVerdict};
@@ -6,16 +8,22 @@ use crate::app::{
     self, App, CommandCompletionState, ExpandDirection, FileTreeItem, FileTreePrompt, FocusedPanel,
     GapCursorHit, InputMode, TargetTab, VisualSelection,
 };
+use crate::error::TuicrError;
 use crate::forge::remote_comments::PrCommentsVisibility;
 use crate::forge::submit::SubmitEvent;
-use crate::input::Action;
+use crate::input::{
+    Action, Invocation, map_file_picker_filter_mode, map_file_tree_mode_with_q_quits,
+    map_file_tree_prompt_mode, map_global_key, map_key_to_action_with_q_quits,
+    map_target_filter_mode, map_theme_picker_filter_mode,
+};
 use crate::model::{ClearScope, LineSide};
-use crate::output::{copy_text_to_clipboard, export_to_clipboard, generate_export_content};
+use crate::output::{
+    copy_text_to_clipboard_with, export_to_clipboard_with, export_to_file, generate_export_content,
+};
 use crate::text_edit::{
     delete_char_before, delete_word_before, next_char_boundary, prev_char_boundary,
 };
 
-const WHEEL_LINES: usize = 3;
 /// Columns scrolled per horizontal mouse wheel tick. Matches the default
 /// step for keyboard arrow scrolling so the two input methods feel
 /// interchangeable.
@@ -35,6 +43,7 @@ const COMMAND_SPECS: &[CommandSpec] = &[
     CommandSpec::new(&["regroup"], CommandKind::Regroup),
     CommandSpec::new(&["edit"], CommandKind::Edit),
     CommandSpec::new(&["clip", "export"], CommandKind::Export),
+    CommandSpec::new(&["clipq"], CommandKind::ExportForceQuit),
     CommandSpec::new(&["copy-url"], CommandKind::CopyUrl),
     CommandSpec::new(
         &["clear"],
@@ -60,6 +69,9 @@ const COMMAND_SPECS: &[CommandSpec] = &[
         &["set relativenumber!"],
         CommandKind::ToggleRelativeLineNumbers,
     ),
+    CommandSpec::new(&["set worddiff"], CommandKind::SetWordDiff(true)),
+    CommandSpec::new(&["set noworddiff"], CommandKind::SetWordDiff(false)),
+    CommandSpec::new(&["set worddiff!"], CommandKind::ToggleWordDiff),
     CommandSpec::new(&["vim", "set vim!"], CommandKind::ToggleVim),
     CommandSpec::new(&["set vim"], CommandKind::SetVim(true)),
     CommandSpec::new(&["novim", "set novim"], CommandKind::SetVim(false)),
@@ -73,6 +85,18 @@ const COMMAND_SPECS: &[CommandSpec] = &[
         CommandKind::ToggleShowReviewed,
     ),
     CommandSpec::new(&["set groups!"], CommandKind::ToggleGroups),
+    CommandSpec::new(&["set minimal"], CommandKind::SetMinimalUi(true)),
+    CommandSpec::new(&["set nominimal"], CommandKind::SetMinimalUi(false)),
+    CommandSpec::new(&["set minimal!"], CommandKind::ToggleMinimalUi),
+    CommandSpec::new(&["set generated"], CommandKind::SetGeneratedCollapsed(true)),
+    CommandSpec::new(
+        &["set nogenerated"],
+        CommandKind::SetGeneratedCollapsed(false),
+    ),
+    CommandSpec::new(
+        &["generated", "set generated!"],
+        CommandKind::ToggleGenerated,
+    ),
     CommandSpec::new(&["diff"], CommandKind::Diff),
     CommandSpec::new(&["focus", "f"], CommandKind::Focus),
     CommandSpec::new(&["stage"], CommandKind::Stage),
@@ -144,6 +168,7 @@ enum CommandKind {
     Regroup,
     Edit,
     Export,
+    ExportForceQuit,
     CopyUrl,
     Clear(ClearScope),
     Help,
@@ -155,6 +180,8 @@ enum CommandKind {
     ToggleWrap,
     SetRelativeLineNumbers(bool),
     ToggleRelativeLineNumbers,
+    SetWordDiff(bool),
+    ToggleWordDiff,
     ToggleVim,
     SetVim(bool),
     SetCommitsVisible(bool),
@@ -162,6 +189,10 @@ enum CommandKind {
     SetShowReviewed(bool),
     ToggleShowReviewed,
     ToggleGroups,
+    SetMinimalUi(bool),
+    ToggleMinimalUi,
+    SetGeneratedCollapsed(bool),
+    ToggleGenerated,
     Diff,
     Focus,
     Stage,
@@ -174,7 +205,7 @@ enum CommandKind {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CommandAfterDispatch {
+pub(crate) enum CommandAfterDispatch {
     ExitCommandMode,
     KeepMode,
 }
@@ -185,15 +216,454 @@ enum CompletionDirection {
     Reverse,
 }
 
+/// How long a first Ctrl+C waits for the second one that exits.
+const CTRL_C_EXIT_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Drop a Ctrl+C warning that has timed out.
+/// Returns `true` when one was dropped, so the main loop can schedule a redraw.
+pub fn clear_expired_ctrl_c(app: &mut App) -> bool {
+    let expired = app
+        .pending_ctrl_c
+        .is_some_and(|first_press| first_press.elapsed() >= CTRL_C_EXIT_TIMEOUT);
+    if expired {
+        app.pending_ctrl_c = None;
+        app.message = None;
+    }
+    expired
+}
+
+/// Handle a key release.
+///
+/// Down/Up Release flips the `*_released_since_arm` flag so the
+/// primed two-press file walk in single-file view requires a
+/// deliberate release + press; held-key auto-repeat (Repeat
+/// events) never satisfies the gate. Terminals without kitty
+/// REPORT_EVENT_TYPES support never emit Release, in which case
+/// `supports_keyboard_enhancement` is false and `cursor_down` /
+/// `cursor_up` never walk: j/k stop at the file's edges.
+pub fn handle_key_release(app: &mut App, key: KeyEvent) {
+    if matches!(key.code, KeyCode::Down | KeyCode::Char('j')) {
+        app.down_released_since_arm = true;
+    }
+    if matches!(key.code, KeyCode::Up | KeyCode::Char('k')) {
+        app.up_released_since_arm = true;
+    }
+}
+
+/// Handle one key press or repeat.
+///
+/// Returns `true` when the frame must be drawn before the next queued key is read.
+pub fn handle_key(app: &mut App, key: KeyEvent) -> bool {
+    // Handle Ctrl+C twice to exit (works across all input modes)
+    // In Comment mode, first Ctrl+C also cancels the comment
+    if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+        // If in comment mode, cancel the comment first
+        if app.input_mode == InputMode::Comment {
+            app.exit_comment_mode();
+        }
+
+        if let Some(first_press) = app.pending_ctrl_c
+            && first_press.elapsed() < CTRL_C_EXIT_TIMEOUT
+        {
+            // Second Ctrl+C within timeout - exit immediately
+            app.should_quit = true;
+            return false;
+        }
+        // First Ctrl+C (or timeout expired) - show warning and start timer
+        app.pending_ctrl_c = Some(Instant::now());
+        app.set_message("Press Ctrl+C again to exit");
+        return false;
+    }
+
+    // Any other key clears the pending Ctrl+C state and message
+    if app.pending_ctrl_c.is_some() {
+        app.pending_ctrl_c = None;
+        app.message = None;
+    }
+
+    // Keys that work the same in every mode (`Ctrl-l` redraw).
+    // Checked before the pending-prefix and vim-editor routing
+    // so they never reach a text buffer.
+    if handle_global_key(app, key) {
+        return false;
+    }
+
+    // Handle pending z command for zz/zt/zb viewport positioning
+    if app.pending_prefix.z {
+        app.pending_prefix.z = false;
+        match key.code {
+            KeyCode::Char('z') => {
+                app.center_cursor();
+                return false;
+            }
+            KeyCode::Char('t') => {
+                app.cursor_to_top();
+                return false;
+            }
+            KeyCode::Char('b') => {
+                app.cursor_to_bottom();
+                return false;
+            }
+            _ => {} // Fall through to normal handling
+        }
+    }
+
+    // Handle pending Z command for ZZ (export+quit) / ZQ (quit)
+    if app.pending_prefix.shift_z {
+        app.pending_prefix.shift_z = false;
+        match key.code {
+            KeyCode::Char('Z') => {
+                // ZZ: save session, export, and quit (same as :wq)
+                handle_write_and_quit(app);
+                return false;
+            }
+            KeyCode::Char('Q') => {
+                // ZQ: quit without exporting (same as q)
+                app.should_quit = true;
+                return false;
+            }
+            _ => {} // Fall through to normal handling
+        }
+    }
+
+    // Handle pending d command for dd delete comment
+    if app.pending_prefix.d {
+        app.pending_prefix.d = false;
+        if key.code == KeyCode::Char('d') && key.modifiers == KeyModifiers::NONE {
+            // In the target selector `dd` deletes the saved
+            // review under the cursor, not a comment.
+            if app.input_mode == InputMode::CommitSelect {
+                handle_commit_select_action(app, Action::SessionsTabDelete);
+                return false;
+            }
+            if app.input_mode == InputMode::Summary {
+                if !app.delete_selected_summary_comment() {
+                    app.set_warning("Selected comment is no longer editable or available");
+                }
+                // Refresh IDs and clamp selection before another queued dd.
+                return true;
+            }
+            if app.cursor_on_locked_comment() {
+                let forge = app.forge_display_name();
+                app.set_message(format!(
+                    "Comment already pushed to {forge} — read only in tuicr"
+                ));
+            } else if !app.delete_comment_at_cursor() {
+                if app.begin_remote_draft_delete() {
+                    // Waiting on the confirmation prompt.
+                } else if app.cursor_on_remote_thread() {
+                    let forge = app.forge_display_name();
+                    app.set_message(format!("{forge} comment — read only in tuicr"));
+                } else {
+                    app.set_message("No comment at cursor");
+                }
+            }
+            return false;
+        }
+        // Otherwise fall through to normal handling
+    }
+
+    // Handle pending leader command for panel focus, file list toggle, and review comments.
+    if app.pending_prefix.leader {
+        app.pending_prefix.leader = false;
+        match key.code {
+            KeyCode::Char('e') => {
+                app.toggle_file_list();
+                return false;
+            }
+            KeyCode::Char('h') => {
+                app.focus_pane_left();
+                return false;
+            }
+            KeyCode::Char('l') => {
+                app.focus_pane_right();
+                return false;
+            }
+            KeyCode::Char('k') => {
+                if app.focused_panel == FocusedPanel::Comments {
+                    app.focused_panel = FocusedPanel::FileList;
+                } else if app.has_inline_commit_selector() {
+                    app.focused_panel = FocusedPanel::CommitSelector;
+                }
+                return false;
+            }
+            KeyCode::Char('j') => {
+                if app.focused_panel == FocusedPanel::FileList && app.has_comment_navigator_items()
+                {
+                    app.focused_panel = FocusedPanel::Comments;
+                } else {
+                    app.focused_panel = FocusedPanel::Diff;
+                }
+                return false;
+            }
+            KeyCode::Char('c') => {
+                app.enter_review_comment_mode();
+                return false;
+            }
+            // `<leader>s` toggles the commit selector pane.
+            KeyCode::Char('s') => {
+                app.toggle_commit_selector();
+                return false;
+            }
+            KeyCode::Char('f') => {
+                app.toggle_single_file_view();
+                return false;
+            }
+            KeyCode::Char('n') => {
+                app.relative_line_numbers = !app.relative_line_numbers;
+                return false;
+            }
+            KeyCode::Char('p') => {
+                app.enter_file_picker_mode();
+                return false;
+            }
+            // `<leader>g` switches the sidebar between the grouped list and
+            // the plain directory tree. The grouping is kept while it is off,
+            // so toggling back never regroups.
+            KeyCode::Char('g') => {
+                app.toggle_grouping();
+                return false;
+            }
+            _ => {}
+        }
+        // Otherwise fall through to normal handling
+    }
+
+    // Vim modal editing: route comment-box keys to the edtui
+    // overlay (app-level keys handled inside).
+    if app.input_mode == InputMode::Comment && app.comment_vim_enabled {
+        app.ensure_comment_vim_editor();
+        if handle_comment_vim_key(app, key) {
+            return false;
+        }
+    }
+
+    // Editing the PR-tab filter is a sub-state of CommitSelect;
+    // route through the filter-specific key map so typed
+    // characters update the filter buffer rather than driving
+    // commit-list navigation.
+    let action = map_normal_path_key(app, key);
+
+    // Handle pending command setters (these work in any mode)
+    match action {
+        Action::PendingZCommand => {
+            app.pending_prefix.z = true;
+            app.pending_count = None;
+            return false;
+        }
+        Action::PendingShiftZCommand => {
+            app.pending_prefix.shift_z = true;
+            app.pending_count = None;
+            return false;
+        }
+        Action::PendingDCommand => {
+            app.pending_prefix.d = true;
+            app.pending_count = None;
+            return false;
+        }
+        Action::PendingLeaderCommand => {
+            app.pending_prefix.leader = true;
+            app.pending_count = None;
+            return false;
+        }
+        _ => {}
+    }
+
+    // Vim-style {count}{motion} (Normal mode only): digits accumulate
+    // into `pending_count`, and the next action consumes it.
+    let mut count = None;
+    if app.input_mode == InputMode::Normal {
+        if let Action::Digit(d) = action {
+            let n = app.pending_count.unwrap_or(0);
+            app.pending_count =
+                Some((n.saturating_mul(10).saturating_add(d as usize)).min(999_999));
+            return false;
+        }
+        count = app.pending_count.take();
+    }
+
+    let previous_mode = app.input_mode;
+    dispatch_action(app, Invocation::new(action, count));
+    if previous_mode != InputMode::Summary && app.input_mode == InputMode::Summary {
+        // Summary identities are populated by rendering before queued input.
+        return true;
+    }
+    false
+}
+
+/// Handle a comment-mode key while vim is active: app-level keys keep their
+/// semantics, everything else feeds the overlay. Always returns `true`.
+fn handle_comment_vim_key(app: &mut App, key: KeyEvent) -> bool {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+
+    // An open `:` command-line captures all input until Enter/Esc.
+    if app.comment_vim_command_active() {
+        match key.code {
+            KeyCode::Enter => app.run_comment_vim_command(),
+            KeyCode::Esc => app.comment_vim_command_cancel(),
+            KeyCode::Backspace => app.comment_vim_command_backspace(),
+            KeyCode::Char(c) if !ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
+                app.comment_vim_command_push(c)
+            }
+            _ => {}
+        }
+        return true;
+    }
+
+    // Alt+Enter (Option+Enter) accepts (save) and Alt+Esc discards (cancel)
+    // directly, in any mode — no double-press. Alt is the one modified Enter/Esc
+    // that reaches the app across terminals, including browser/web terminals
+    // like zellij web (where Shift/Cmd+Enter get stripped or grabbed). Plain
+    // Enter still inserts a newline in Insert mode, so Alt+Enter is free here.
+    if key.modifiers.contains(KeyModifiers::ALT) {
+        match key.code {
+            KeyCode::Enter => {
+                app.save_comment();
+                return true;
+            }
+            KeyCode::Esc => {
+                app.exit_comment_mode();
+                return true;
+            }
+            _ => {}
+        }
+    }
+
+    let normal = app.comment_vim_in_normal_mode();
+
+    // In Normal mode a first plain Enter/Esc arms a confirm (header shows the
+    // hint); a second consecutive press saves (`:w`) / cancels (`:q`).
+    if normal && key.modifiers.is_empty() {
+        match key.code {
+            KeyCode::Enter => {
+                app.comment_vim_enter_normal();
+                return true;
+            }
+            // `q` behaves exactly like Esc here (arm/confirm cancel).
+            KeyCode::Esc | KeyCode::Char('q') => {
+                app.comment_vim_esc_normal();
+                return true;
+            }
+            _ => {}
+        }
+    }
+    // Any other key breaks a pending double-press sequence.
+    app.comment_vim_reset_pending();
+
+    match key.code {
+        // Save shortcut in any mode (Ctrl-C cancel is handled earlier).
+        KeyCode::Char('s') if ctrl => app.save_comment(),
+        KeyCode::Enter if ctrl => app.save_comment(),
+        // Tab cycles the comment type in Normal mode; in Insert it inserts a
+        // soft tab (`comment_tab_width` spaces).
+        KeyCode::Tab | KeyCode::Char('\t') if normal => app.cycle_comment_type(),
+        KeyCode::Tab | KeyCode::Char('\t') => app.comment_vim_insert_soft_tab(),
+        KeyCode::BackTab if normal => app.cycle_comment_type_reverse(),
+        // `:` opens the command-line in Normal mode (`:w` saves, `:q` cancels).
+        // Esc/Enter in Normal fall through to edtui (Esc is a no-op there).
+        KeyCode::Char(':') if normal => app.start_comment_vim_command(),
+        _ => app.comment_vim_feed_key(key),
+    }
+    true
+}
+
+/// Run an invocation in the active context, applying its count.
+pub fn dispatch_action(app: &mut App, invocation: impl Into<Invocation>) {
+    let (invocation, times) = invocation.into().resolve();
+    // A count repeats the action; the last run takes the invocation itself.
+    for _ in 1..times {
+        dispatch_once(app, invocation.clone());
+    }
+    dispatch_once(app, invocation);
+}
+
+fn dispatch_once(app: &mut App, invocation: Invocation) {
+    if handle_mode_independent_action(app, &invocation) {
+        return;
+    }
+    let action = invocation.action;
+    match app.input_mode {
+        InputMode::Help | InputMode::MessageDetails => handle_help_action(app, action),
+        InputMode::Summary => handle_summary_action(app, action),
+        InputMode::Command => handle_command_action(app, action),
+        InputMode::Search => handle_search_action(app, action),
+        InputMode::Comment => handle_comment_action(app, action),
+        InputMode::Confirm => handle_confirm_action(app, action),
+        InputMode::CommitSelect => handle_commit_select_action(app, action),
+        InputMode::VisualSelect => handle_visual_action(app, action),
+        InputMode::SubmitResolver => handle_submit_resolver_action(app, action),
+        InputMode::SubmitConfirm => handle_submit_confirm_action(app, action),
+        InputMode::SubmitActionPicker => handle_submit_action_picker_action(app, action),
+        InputMode::ThemePicker => handle_theme_picker_action(app, action),
+        InputMode::FilePicker => handle_file_picker_action(app, action),
+        InputMode::GroupingFeedback => handle_grouping_feedback_action(app, action),
+        InputMode::MediaViewer => handle_media_viewer_action(app, action),
+        InputMode::Normal => handle_normal_action(app, action),
+    }
+}
+
+/// Handle actions that behave the same in every mode.
+/// Returns `true` when `action` was one of them.
+fn handle_mode_independent_action(app: &mut App, invocation: &Invocation) -> bool {
+    let Invocation { action, count } = invocation;
+    match action {
+        Action::GoToLine | Action::GoToOldLine => {
+            let side = if *action == Action::GoToLine {
+                LineSide::New
+            } else {
+                LineSide::Old
+            };
+            match count {
+                Some(line) => app.go_to_source_line(*line as u32, side),
+                None => app.set_message("Type a line number first, e.g. 42G"),
+            }
+        }
+        _ => return false,
+    }
+    true
+}
+
+/// Handle a key that means the same thing in every input mode (see
+/// `map_global_key`). Returns `true` when the key was consumed, so the caller
+/// skips the per-mode maps.
+pub fn handle_global_key(app: &mut App, key: KeyEvent) -> bool {
+    match map_global_key(key) {
+        Action::Redraw => {
+            app.request_full_redraw();
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Map a key press to an `Action` for the current mode. An open text prompt
+/// (PR filter, file-tree prompt, theme/file picker filter) owns the keys first,
+/// whatever panel has focus; the file tree has its own map otherwise.
+pub fn map_normal_path_key(app: &App, key: KeyEvent) -> Action {
+    if app.input_mode == InputMode::CommitSelect && app.pr_filter_editing() {
+        map_target_filter_mode(key)
+    } else if app.input_mode == InputMode::Normal && app.file_tree_prompt_editing() {
+        map_file_tree_prompt_mode(key)
+    } else if app.input_mode == InputMode::ThemePicker && app.theme_picker_filtering() {
+        map_theme_picker_filter_mode(key)
+    } else if app.input_mode == InputMode::FilePicker && app.file_picker_filtering() {
+        map_file_picker_filter_mode(key)
+    } else if app.input_mode == InputMode::Normal && app.focused_panel == FocusedPanel::FileList {
+        map_file_tree_mode_with_q_quits(key, app.leader_key, app.q_quits)
+    } else {
+        map_key_to_action_with_q_quits(key, app.input_mode, app.leader_key, app.q_quits)
+    }
+}
+
 pub fn handle_mouse_event(app: &mut App, event: MouseEvent) {
     let pos = Position::new(event.column, event.row);
     match event.kind {
         MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
             let scroll_up = matches!(event.kind, MouseEventKind::ScrollUp);
             let action = if scroll_up {
-                Action::MouseScrollUp(WHEEL_LINES)
+                Action::MouseScrollUp(app.mouse_scroll_lines)
             } else {
-                Action::MouseScrollDown(WHEEL_LINES)
+                Action::MouseScrollDown(app.mouse_scroll_lines)
             };
             let over_file_list = app.file_list_area.is_some_and(|r| r.contains(pos));
             let over_diff = app.diff_area.is_some_and(|r| r.contains(pos));
@@ -203,6 +673,9 @@ pub fn handle_mouse_event(app: &mut App, event: MouseEvent) {
                 InputMode::Summary => handle_summary_action(app, action),
                 InputMode::ThemePicker => {
                     app.move_theme_picker_selection(if scroll_up { -1 } else { 1 });
+                }
+                InputMode::FilePicker => {
+                    app.move_file_picker_selection(if scroll_up { -1 } else { 1 });
                 }
                 InputMode::CommitSelect | InputMode::Normal if over_commit_list => {
                     wheel_commit_list(app, scroll_up);
@@ -269,6 +742,11 @@ pub fn handle_mouse_event(app: &mut App, event: MouseEvent) {
         MouseEventKind::Drag(MouseButton::Left)
             if matches!(app.input_mode, InputMode::Normal | InputMode::VisualSelect) =>
         {
+            // An open file-tree prompt owns input; a drag must not start a
+            // visual selection (it would strand the draft in VisualSelect).
+            if app.file_tree_prompt_editing() {
+                return;
+            }
             let Some(sel) = app.visual_selection else {
                 return;
             };
@@ -337,7 +815,7 @@ fn wheel_commit_list(app: &mut App, scroll_up: bool) {
     } else {
         scroll_up
     };
-    for _ in 0..WHEEL_LINES {
+    for _ in 0..app.mouse_scroll_lines {
         if scroll_up {
             app.commit_select_up();
         } else {
@@ -382,7 +860,7 @@ fn handle_left_click(app: &mut App, pos: Position) {
     {
         app.focused_panel = FocusedPanel::CommitSelector;
         app.commit_list_cursor = idx;
-        handle_commit_selector_action(app, Action::SelectFile);
+        handle_commit_selector_action(app, Action::ToggleExpand);
         return;
     }
 
@@ -402,16 +880,26 @@ fn handle_copy_pr_url(app: &mut App) {
     };
     let url = pr.url.clone();
 
-    match copy_text_to_clipboard(&url) {
-        Ok(true) => app.set_message("PR URL copied to clipboard (via terminal)"),
-        Ok(false) => app.set_message("PR URL copied to clipboard"),
+    match copy_text_to_clipboard_with(
+        &url,
+        app.clipboard_override.as_deref(),
+        app.clipboard_command.as_deref(),
+    ) {
+        Ok(copy) => app.set_copy_status(&copy, copy.message("PR URL")),
         Err(e) => app.set_warning(format!("Failed to copy PR URL: {e}")),
     }
 }
 
 /// Export review: either to clipboard or set pending stdout output based on app.output_to_stdout.
 /// When output_to_stdout is true, stores the content and sets should_quit.
-fn handle_export(app: &mut App) {
+/// Returns false when nothing was exported; the reason is then on the status line.
+fn handle_export(app: &mut App) -> bool {
+    export_review(app, false)
+}
+
+/// Like `handle_export`, but with `quitting` a clipboard fallback warning is
+/// kept for after exit, since the status bar would never show it.
+fn export_review(app: &mut App, quitting: bool) -> bool {
     let slug = app.session_slug();
     if app.output_to_stdout {
         match generate_export_content(
@@ -421,25 +909,81 @@ fn handle_export(app: &mut App) {
             &app.export,
             &app.forge_review_threads,
             slug.as_deref(),
+            &app.export_diff(),
         ) {
             Ok(content) => {
                 app.pending_stdout_output = Some(content);
                 app.should_quit = true;
+                true
             }
-            Err(e) => app.set_warning(format!("{e}")),
+            Err(e) => {
+                app.set_warning(format!("{e}"));
+                false
+            }
         }
     } else {
-        match export_to_clipboard(
+        match export_to_clipboard_with(
             &app.session,
             &app.diff_source,
             &app.comment_types,
             &app.export,
             &app.forge_review_threads,
             slug.as_deref(),
+            &app.export_diff(),
+            app.clipboard_override.as_deref(),
+            app.clipboard_command.as_deref(),
         ) {
-            Ok(msg) => app.set_message(msg),
-            Err(e) => app.set_warning(format!("{e}")),
+            Ok(copy) => {
+                if quitting {
+                    app.pending_exit_warning = copy.fallback_warning;
+                } else {
+                    app.set_copy_status(&copy, copy.message("Review"));
+                }
+                true
+            }
+            Err(e) => {
+                app.set_warning(format!("{e}"));
+                false
+            }
         }
+    }
+}
+
+/// The path given to `:file <path>`, or `Some("")` for a bare `:file`.
+fn file_command_path(cmd: &str) -> Option<&str> {
+    let rest = cmd.strip_prefix("file")?;
+    (rest.is_empty() || rest.starts_with(' ')).then(|| rest.trim())
+}
+
+/// `:file <path>`: write the review to a file. A leading `~/` means home.
+fn handle_export_to_file(app: &mut App, path: &str) {
+    if path.is_empty() {
+        app.set_warning("Usage: :file <path>");
+        return;
+    }
+    let path = match path.strip_prefix("~/") {
+        Some(rest) => directories::BaseDirs::new()
+            .map(|dirs| dirs.home_dir().join(rest))
+            .unwrap_or_else(|| path.into()),
+        None => path.into(),
+    };
+    let slug = app.session_slug();
+    match export_to_file(
+        &app.session,
+        &app.diff_source,
+        &app.comment_types,
+        &app.export,
+        &app.forge_review_threads,
+        slug.as_deref(),
+        &path,
+        &app.export_diff(),
+    ) {
+        Ok(msg) => app.set_message(msg),
+        Err(TuicrError::Io(e)) => {
+            app.set_warning(format!("Could not write {}: {e}", path.display()))
+        }
+        Err(TuicrError::NoComments) => app.set_warning("No comments to write"),
+        Err(e) => app.set_warning(format!("{e}")),
     }
 }
 
@@ -459,10 +1003,73 @@ fn handle_copy_comment_at_cursor(app: &mut App) {
         }
         return;
     };
-    match copy_text_to_clipboard(&content) {
-        Ok(true) => app.set_message("Comment copied to clipboard (via terminal)"),
-        Ok(false) => app.set_message("Comment copied to clipboard"),
+    match copy_text_to_clipboard_with(
+        &content,
+        app.clipboard_override.as_deref(),
+        app.clipboard_command.as_deref(),
+    ) {
+        Ok(copy) => app.set_copy_status(&copy, copy.message("Comment")),
         Err(e) => app.set_warning(format!("{e}")),
+    }
+}
+
+/// Which key asked to save and quit. They differ only under
+/// `copy_on_quit = "ask"`: `:wq` prompts, `ZZ` copies without asking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WriteQuitKey {
+    /// `:wq` / `:x`
+    Command,
+    /// `ZZ`
+    ZZ,
+}
+
+/// Tail of `:wq` / `:x` / `ZZ` once the session is saved: decide whether the
+/// review reaches the clipboard (or stdout) before quitting, per config
+/// `copy_on_quit`. Returns `KeepMode` when a confirmation prompt was opened
+/// and the caller must stay in the new mode.
+pub(crate) fn finish_write_quit(app: &mut App, key: WriteQuitKey) -> CommandAfterDispatch {
+    if !app.session.has_comments() {
+        app.should_quit = true;
+        return CommandAfterDispatch::ExitCommandMode;
+    }
+    // `--stdout` is an explicit request for the export, so it wins over config.
+    if app.output_to_stdout {
+        match key {
+            // `:wq` stays open to show an export failure; `ZZ` has always quit.
+            WriteQuitKey::Command => {
+                handle_export(app);
+            }
+            WriteQuitKey::ZZ => handle_export_and_quit(app),
+        }
+        return CommandAfterDispatch::ExitCommandMode;
+    }
+    match quit_copy_plan(app.copy_on_quit, key) {
+        QuitCopyPlan::Quit => app.should_quit = true,
+        QuitCopyPlan::CopyAndQuit => handle_export_and_quit(app),
+        QuitCopyPlan::Prompt => {
+            app.exit_command_mode();
+            app.enter_confirm_mode(app::ConfirmAction::CopyAndQuit);
+            return CommandAfterDispatch::KeepMode;
+        }
+    }
+    CommandAfterDispatch::ExitCommandMode
+}
+
+/// What a save-and-quit does about the clipboard once comments exist.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QuitCopyPlan {
+    Quit,
+    CopyAndQuit,
+    Prompt,
+}
+
+fn quit_copy_plan(policy: app::CopyOnQuit, key: WriteQuitKey) -> QuitCopyPlan {
+    use app::CopyOnQuit;
+
+    match (policy, key) {
+        (CopyOnQuit::Never, _) => QuitCopyPlan::Quit,
+        (CopyOnQuit::Always, _) | (CopyOnQuit::Ask, WriteQuitKey::ZZ) => QuitCopyPlan::CopyAndQuit,
+        (CopyOnQuit::Ask, WriteQuitKey::Command) => QuitCopyPlan::Prompt,
     }
 }
 
@@ -472,6 +1079,18 @@ fn handle_copy_comment_at_cursor(app: &mut App) {
 pub fn handle_export_and_quit(app: &mut App) {
     handle_export(app);
     app.should_quit = true;
+}
+
+/// ZZ: save the session, then quit the way `:wq` would (see
+/// `finish_write_quit`). A failed save reports the error and stays open, like
+/// `:wq`.
+pub fn handle_write_and_quit(app: &mut App) {
+    match app.save_current_session_merging_external() {
+        Ok(_) => {
+            finish_write_quit(app, WriteQuitKey::ZZ);
+        }
+        Err(e) => app.set_error(format!("Save failed: {e}")),
+    }
 }
 
 fn comment_line_start(buffer: &str, cursor: usize) -> usize {
@@ -668,6 +1287,9 @@ pub fn handle_command_action(app: &mut App, action: Action) {
                 dispatch_command(app, spec.kind)
             } else if let Some((lineno, side)) = parse_lineno_command(&cmd) {
                 app.go_to_source_line(lineno, side);
+                CommandAfterDispatch::ExitCommandMode
+            } else if let Some(path) = file_command_path(&cmd) {
+                handle_export_to_file(app, path);
                 CommandAfterDispatch::ExitCommandMode
             } else if let Some(name) = cmd.strip_prefix("theme ") {
                 let name = name.trim();
@@ -994,20 +1616,7 @@ fn dispatch_command(app: &mut App, kind: CommandKind) -> CommandAfterDispatch {
         }
         CommandKind::WriteQuit => {
             match app.save_current_session_merging_external() {
-                Ok(_) => {
-                    if app.session.has_comments() {
-                        if app.output_to_stdout {
-                            // Skip confirmation dialog, export directly.
-                            handle_export(app);
-                        } else {
-                            app.exit_command_mode();
-                            app.enter_confirm_mode(app::ConfirmAction::CopyAndQuit);
-                            return CommandAfterDispatch::KeepMode;
-                        }
-                    } else {
-                        app.should_quit = true;
-                    }
-                }
+                Ok(_) => return finish_write_quit(app, WriteQuitKey::Command),
                 Err(e) => app.set_error(format!("Save failed: {e}")),
             }
             CommandAfterDispatch::ExitCommandMode
@@ -1026,6 +1635,12 @@ fn dispatch_command(app: &mut App, kind: CommandKind) -> CommandAfterDispatch {
         }
         CommandKind::Export => {
             handle_export(app);
+            CommandAfterDispatch::ExitCommandMode
+        }
+        CommandKind::ExportForceQuit => {
+            if export_review(app, true) {
+                app.should_quit = true;
+            }
             CommandAfterDispatch::ExitCommandMode
         }
         CommandKind::CopyUrl => {
@@ -1084,6 +1699,14 @@ fn dispatch_command(app: &mut App, kind: CommandKind) -> CommandAfterDispatch {
             app.relative_line_numbers = !app.relative_line_numbers;
             CommandAfterDispatch::ExitCommandMode
         }
+        CommandKind::SetWordDiff(enabled) => {
+            app.set_word_diff(enabled);
+            CommandAfterDispatch::ExitCommandMode
+        }
+        CommandKind::ToggleWordDiff => {
+            app.set_word_diff(!app.word_diff);
+            CommandAfterDispatch::ExitCommandMode
+        }
         CommandKind::ToggleVim => {
             app.toggle_comment_vim();
             CommandAfterDispatch::ExitCommandMode
@@ -1110,6 +1733,23 @@ fn dispatch_command(app: &mut App, kind: CommandKind) -> CommandAfterDispatch {
         }
         CommandKind::ToggleGroups => {
             app.toggle_grouping();
+            CommandAfterDispatch::ExitCommandMode
+        }
+
+        CommandKind::SetMinimalUi(enabled) => {
+            app.set_minimal_ui(enabled);
+            CommandAfterDispatch::ExitCommandMode
+        }
+        CommandKind::ToggleMinimalUi => {
+            app.toggle_minimal_ui();
+            CommandAfterDispatch::ExitCommandMode
+        }
+        CommandKind::SetGeneratedCollapsed(collapse) => {
+            app.set_collapse_generated(collapse);
+            CommandAfterDispatch::ExitCommandMode
+        }
+        CommandKind::ToggleGenerated => {
+            app.toggle_collapse_generated();
             CommandAfterDispatch::ExitCommandMode
         }
         CommandKind::Diff => {
@@ -1177,6 +1817,36 @@ fn reload_review(app: &mut App) {
             app.set_error(format!("Reload failed: {e}"));
         }
     } else {
+        match app.refresh_revision_range() {
+            Ok(app::RevisionRefresh::Reloaded {
+                file_count,
+                invalidated,
+                added_commits,
+            }) => {
+                let comment_suffix = match &comment_reload {
+                    Ok(added) if *added > 0 => format!(", loaded {added} external comments"),
+                    Ok(_) => String::new(),
+                    Err(e) => format!(", comment reload failed: {e}"),
+                };
+                let changed_suffix = if invalidated > 0 {
+                    format!(", {invalidated} changed since last review")
+                } else {
+                    String::new()
+                };
+                app.set_message(format!(
+                    "Refreshed the revision range: {file_count} files, {added_commits} new \
+                     commits{changed_suffix}{comment_suffix}"
+                ));
+                return;
+            }
+            // No re-resolution happened, but the reload still has to run: it
+            // refreshes `-r --file` drafts and any other on-disk input.
+            Ok(app::RevisionRefresh::Unchanged | app::RevisionRefresh::NotApplicable) => {}
+            Err(e) => {
+                app.set_error(format!("Reload failed: {e}"));
+                return;
+            }
+        }
         match app.reload_diff_files() {
             Ok((count, invalidated)) => {
                 let comment_suffix = match comment_reload {
@@ -1193,6 +1863,11 @@ fn reload_review(app: &mut App) {
                 } else {
                     app.set_message(format!("Reloaded {count} files{comment_suffix}"));
                 }
+            }
+            // A staged or unstaged review can empty out under it, for example
+            // after a commit. That is an empty review, not a failed reload.
+            Err(crate::error::TuicrError::NoChanges) if app.reload_can_empty() => {
+                app.show_emptied_review();
             }
             Err(e) => app.set_error(format!("Reload failed: {e}")),
         }
@@ -1321,6 +1996,22 @@ pub fn handle_search_action(app: &mut App, action: Action) {
 
 /// Handle actions in Comment mode (text input for comments)
 pub fn handle_comment_action(app: &mut App, action: Action) {
+    if matches!(
+        action,
+        Action::InsertChar(_)
+            | Action::Paste(_)
+            | Action::DeleteChar
+            | Action::DeleteWord
+            | Action::ClearLine
+            | Action::TextCursorLeft
+            | Action::TextCursorRight
+            | Action::TextCursorLineStart
+            | Action::TextCursorLineEnd
+            | Action::TextCursorWordLeft
+            | Action::TextCursorWordRight
+    ) {
+        app.comment_preferred_column = None;
+    }
     match action {
         Action::InsertChar(c) => {
             app.comment_buffer.insert(app.comment_cursor, c);
@@ -1339,6 +2030,15 @@ pub fn handle_comment_action(app: &mut App, action: Action) {
         Action::SubmitInput => app.save_comment(),
         Action::CycleCommentType => app.cycle_comment_type(),
         Action::CycleCommentTypeReverse => app.cycle_comment_type_reverse(),
+        Action::TextCursorUp | Action::TextCursorDown => {
+            app.comment_cursor = crate::ui::comment_panel::move_comment_cursor(
+                &app.comment_buffer,
+                app.comment_cursor,
+                app.diff_state.viewport_width.saturating_sub(1),
+                matches!(action, Action::TextCursorDown),
+                &mut app.comment_preferred_column,
+            );
+        }
         Action::TextCursorLeft => {
             app.comment_cursor = prev_char_boundary(&app.comment_buffer, app.comment_cursor);
         }
@@ -1371,8 +2071,20 @@ pub fn handle_comment_action(app: &mut App, action: Action) {
 
 /// Handle actions in Confirm mode (Y/N prompts)
 pub fn handle_confirm_action(app: &mut App, action: Action) {
+    // Only the quit prompts end the session. A Sessions-tab delete answers
+    // in place and returns to the selector.
+    let quits = !matches!(
+        app.pending_confirm,
+        Some(app::ConfirmAction::DeleteSession | app::ConfirmAction::DeleteRemoteDraft)
+    );
     match action {
         Action::ConfirmYes => {
+            if let Some(app::ConfirmAction::DeleteSession) = app.pending_confirm {
+                app.sessions_tab_delete_selected();
+            }
+            if let Some(app::ConfirmAction::DeleteRemoteDraft) = app.pending_confirm {
+                app.spawn_remote_draft_delete();
+            }
             if let Some(app::ConfirmAction::CopyAndQuit) = app.pending_confirm {
                 let slug = app.session_slug();
                 if app.output_to_stdout {
@@ -1383,30 +2095,35 @@ pub fn handle_confirm_action(app: &mut App, action: Action) {
                         &app.export,
                         &app.forge_review_threads,
                         slug.as_deref(),
+                        &app.export_diff(),
                     ) {
                         Ok(content) => app.pending_stdout_output = Some(content),
                         Err(e) => app.set_warning(format!("{e}")),
                     }
                 } else {
-                    match export_to_clipboard(
+                    match export_to_clipboard_with(
                         &app.session,
                         &app.diff_source,
                         &app.comment_types,
                         &app.export,
                         &app.forge_review_threads,
                         slug.as_deref(),
+                        &app.export_diff(),
+                        app.clipboard_override.as_deref(),
+                        app.clipboard_command.as_deref(),
                     ) {
-                        Ok(msg) => app.set_message(msg),
+                        // tuicr quits next, so the status bar would never show it.
+                        Ok(copy) => app.pending_exit_warning = copy.fallback_warning,
                         Err(e) => app.set_warning(format!("{e}")),
                     }
                 }
             }
             app.exit_confirm_mode();
-            app.should_quit = true;
+            app.should_quit = quits;
         }
         Action::ConfirmNo => {
             app.exit_confirm_mode();
-            app.should_quit = true;
+            app.should_quit = quits;
         }
         Action::Quit => app.should_quit = true,
         _ => {}
@@ -1441,7 +2158,7 @@ pub fn handle_commit_select_action(app: &mut App, action: Action) {
             if app.cancel_pr_open() {
                 return;
             }
-            if app.commit_selection_range.is_none() {
+            if !app.selector_opened_from_review && app.commit_selection_range.is_none() {
                 return;
             }
             if let Err(e) = app.exit_commit_select_mode() {
@@ -1463,6 +2180,12 @@ fn handle_sessions_target_action(app: &mut App, action: Action) {
         Action::ConfirmCommitSelect => {
             if let Err(e) = app.sessions_tab_select() {
                 app.set_error(format!("Failed to open session: {e}"));
+            }
+        }
+        Action::SessionsTabToggleShowEmpty => app.sessions_tab_toggle_show_empty(),
+        Action::SessionsTabDelete => {
+            if app.sessions_tab.cursor_session().is_some() {
+                app.enter_confirm_mode(app::ConfirmAction::DeleteSession);
             }
         }
         // Space is a no-op: sessions are picked, not multi-selected.
@@ -1561,9 +2284,14 @@ pub fn handle_commit_selector_action(app: &mut App, action: Action) {
                 app.commit_select_up();
             }
         }
-        // Toggle + auto-advance so repeated presses sweep a contiguous run.
+        // Space toggles + auto-advances so repeated presses sweep a contiguous
+        // run; Enter selects only the cursor commit, unselecting the others.
         Action::ToggleExpand | Action::ToggleCommitSelect | Action::SelectFile => {
-            app.toggle_commit_selection_and_advance();
+            if action == Action::SelectFile {
+                app.select_only_cursor_commit();
+            } else {
+                app.toggle_commit_selection_and_advance();
+            }
             // PR mode reloads via the forge `compare` API on a background
             // thread (persisting the new range so it survives a restart);
             // local reviews reload from the VCS.
@@ -1571,7 +2299,10 @@ pub fn handle_commit_selector_action(app: &mut App, action: Action) {
                 app.set_error(format!("Failed to load diff: {e}"));
             }
         }
-        Action::ExitMode => {
+        // Normal mode maps Esc to `ClearSearchHighlight`; in this pane it
+        // also returns focus to the diff.
+        Action::ClearSearchHighlight => {
+            app.clear_search_highlight();
             app.focused_panel = FocusedPanel::Diff;
         }
         _ => handle_shared_normal_action(app, action),
@@ -1581,16 +2312,12 @@ pub fn handle_commit_selector_action(app: &mut App, action: Action) {
 /// Handle actions in VisualSelect mode
 pub fn handle_visual_action(app: &mut App, action: Action) {
     match action {
-        Action::CursorDown(n) => {
-            app.cursor_down(n);
-            app.extend_visual_to_cursor();
-        }
-        Action::CursorUp(n) => {
-            app.cursor_up(n);
-            app.extend_visual_to_cursor();
-        }
-        Action::AddRangeComment => {
-            if app.visual_selection_line_range().is_some() {
+        Action::CursorDown(n) => app.visual_cursor_down(n),
+        Action::CursorUp(n) => app.visual_cursor_up(n),
+        Action::AddRangeComment | Action::AddRangeSuggestion => {
+            if action == Action::AddRangeSuggestion {
+                app.enter_suggestion_from_visual();
+            } else if app.visual_selection_line_range().is_some() {
                 app.enter_comment_from_visual();
             } else {
                 app.set_warning("Invalid selection - move cursor to a diff line");
@@ -1599,8 +2326,9 @@ pub fn handle_visual_action(app: &mut App, action: Action) {
         }
         Action::ExportToClipboard => {
             match app.copy_visual_selection() {
-                Ok(0) => app.set_message("Nothing to copy"),
-                Ok(n) => app.set_message(format!("Copied {n} chars")),
+                Ok((0, _)) => app.set_message("Nothing to copy"),
+                Ok((_, Some(warning))) => app.set_warning(warning),
+                Ok((n, None)) => app.set_message(format!("Copied {n} chars")),
                 Err(e) => app.set_warning(format!("{e}")),
             }
             app.exit_visual_mode();
@@ -1610,13 +2338,56 @@ pub fn handle_visual_action(app: &mut App, action: Action) {
         Action::QuitHint => app.set_message(QUIT_HINT_MESSAGE),
         Action::ScrollViewDown(n) | Action::MouseScrollDown(n) => app.scroll_view_down(n),
         Action::ScrollViewUp(n) | Action::MouseScrollUp(n) => app.scroll_view_up(n),
-        Action::HalfPageDown => app.page_down(app.diff_state.viewport_height / 2),
-        Action::HalfPageUp => app.page_up(app.diff_state.viewport_height / 2),
-        Action::PageDown => app.page_down(app.diff_state.viewport_height),
-        Action::PageUp => app.page_up(app.diff_state.viewport_height),
+        Action::HalfPageDown => app.visual_page_down(app.diff_state.viewport_height / 2),
+        Action::HalfPageUp => app.visual_page_up(app.diff_state.viewport_height / 2),
+        Action::PageDown => app.visual_page_down(app.diff_state.viewport_height),
+        Action::PageUp => app.visual_page_up(app.diff_state.viewport_height),
         _ => {}
     }
     clear_visual_if_cursor_offscreen(app);
+}
+
+/// Route an action in `InputMode::Normal`. An open file-tree prompt owns
+/// input regardless of which panel has focus (a mouse click can move focus
+/// off the tree while the prompt is still open); otherwise focus decides.
+pub fn handle_normal_action(app: &mut App, action: Action) {
+    if app.file_tree_prompt_editing() {
+        return handle_file_list_action(app, action);
+    }
+    match app.focused_panel {
+        FocusedPanel::FileList => handle_file_list_action(app, action),
+        FocusedPanel::Comments => handle_comment_navigator_action(app, action),
+        FocusedPanel::Diff => handle_diff_action(app, action),
+        FocusedPanel::CommitSelector => handle_commit_selector_action(app, action),
+    }
+}
+
+/// Route a bracketed-paste payload to whichever input is accepting text.
+/// Everything else ignores it, so pasted text never drives normal-mode keys.
+pub fn handle_paste(app: &mut App, text: String) {
+    // Vim comment box: feed the overlay so the buffer stays synced.
+    if app.input_mode == InputMode::Comment && app.comment_vim_enabled {
+        app.ensure_comment_vim_editor();
+        app.comment_vim_feed_paste(text);
+        return;
+    }
+    let action = Action::Paste(text);
+    match app.input_mode {
+        InputMode::Comment => handle_comment_action(app, action),
+        InputMode::Command => handle_command_action(app, action),
+        InputMode::Search => handle_search_action(app, action),
+        InputMode::CommitSelect if app.pr_filter_editing() => {
+            handle_commit_select_action(app, action)
+        }
+        InputMode::Normal if app.file_tree_prompt_editing() => handle_file_list_action(app, action),
+        InputMode::ThemePicker if app.theme_picker_filtering() => {
+            handle_theme_picker_action(app, action)
+        }
+        InputMode::FilePicker if app.file_picker_filtering() => {
+            handle_file_picker_action(app, action)
+        }
+        _ => {}
+    }
 }
 
 /// Handle actions when file list panel is focused
@@ -1694,6 +2465,36 @@ fn handle_file_tree_prompt_action(app: &mut App, action: Action) {
     }
 }
 
+/// Handle actions in `InputMode::FilePicker`, with the same draft gate as
+/// `handle_theme_picker_action`.
+pub fn handle_file_picker_action(app: &mut App, action: Action) {
+    if app.file_picker_filtering() {
+        match action {
+            Action::InsertChar(c) => app.file_picker_filter_insert_char(c),
+            Action::Paste(text) => text
+                .chars()
+                .filter(|c| !matches!(c, '\n' | '\r'))
+                .for_each(|c| app.file_picker_filter_insert_char(c)),
+            Action::DeleteChar => app.file_picker_filter_delete_char(),
+            Action::ClearLine => app.file_picker_filter_clear_line(),
+            Action::CursorDown(n) => app.move_file_picker_selection(n as isize),
+            Action::CursorUp(n) => app.move_file_picker_selection(-(n as isize)),
+            Action::SubmitInput => app.submit_file_picker_filter(),
+            Action::ExitMode => app.cancel_file_picker_filter(),
+            _ => {}
+        }
+        return;
+    }
+    match action {
+        Action::CursorDown(n) => app.move_file_picker_selection(n as isize),
+        Action::CursorUp(n) => app.move_file_picker_selection(-(n as isize)),
+        Action::FilePickerFilter => app.begin_file_picker_filter(),
+        Action::SubmitInput => app.confirm_file_picker(),
+        Action::ExitMode => app.cancel_file_picker(),
+        _ => {}
+    }
+}
+
 /// Handle actions in `InputMode::ThemePicker`. Mirrors
 /// `handle_file_list_action`'s prompt-editing gate: while the `/` filter
 /// draft is open, input goes to `handle_theme_picker_filter_action` instead
@@ -1733,6 +2534,10 @@ pub fn handle_media_viewer_action(app: &mut App, action: Action) {
 fn handle_theme_picker_filter_action(app: &mut App, action: Action) {
     match action {
         Action::InsertChar(c) => app.theme_picker_filter_insert_char(c),
+        Action::Paste(text) => text
+            .chars()
+            .filter(|c| !matches!(c, '\n' | '\r'))
+            .for_each(|c| app.theme_picker_filter_insert_char(c)),
         Action::DeleteChar => app.theme_picker_filter_delete_char(),
         Action::ClearLine => app.theme_picker_filter_clear_line(),
         Action::SubmitInput => app.commit_theme_picker_filter(),
@@ -1826,6 +2631,16 @@ pub fn handle_diff_action(app: &mut App, action: Action) {
                 },
             }
         }
+        // Space already means "expand what's under the cursor" in the file
+        // list and the commit selector; in the diff panel it was unbound, so
+        // it takes on the same meaning here: toggle whether the current
+        // file's diff body is shown, regardless of why it defaulted to
+        // collapsed or expanded.
+        Action::ToggleExpand => {
+            if !app.toggle_file_collapse() {
+                handle_shared_normal_action(app, action);
+            }
+        }
         Action::SelectFileFull => {
             if let Some(hit) = app.get_gap_at_cursor() {
                 match hit {
@@ -1873,7 +2688,7 @@ fn handle_shared_normal_action(app: &mut App, action: Action) {
         Action::HalfPageUp => app.page_up(app.diff_state.viewport_height / 2),
         Action::PageDown => app.page_down(app.diff_state.viewport_height),
         Action::PageUp => app.page_up(app.diff_state.viewport_height),
-        Action::GoToTop => app.jump_to_file(0),
+        Action::GoToTop => app.jump_to_top(),
         Action::GoToBottom => app.jump_to_bottom(),
         Action::NextFile => app.next_file(),
         Action::PrevFile => app.prev_file(),
@@ -1949,7 +2764,9 @@ fn handle_shared_normal_action(app: &mut App, action: Action) {
         Action::EditComment => edit_comment_at_cursor(app, !app.comment_vim_enabled),
         // `A` (vim only) edits with the text cursor at end-of-line.
         Action::EditCommentAtEnd if app.comment_vim_enabled => edit_comment_at_cursor(app, true),
-        Action::ExportToClipboard => handle_export(app),
+        Action::ExportToClipboard => {
+            handle_export(app);
+        }
         Action::CopyCommentAtCursor => handle_copy_comment_at_cursor(app),
         Action::SearchNext => {
             app.search_next_in_diff();
@@ -2121,7 +2938,28 @@ pub fn handle_submit_confirm_action(app: &mut App, action: Action) {
 
 #[cfg(test)]
 mod command_tests {
-    use super::{CommandKind, command_spec_for};
+    use super::{CommandKind, QuitCopyPlan, WriteQuitKey, command_spec_for, quit_copy_plan};
+    use crate::app::CopyOnQuit;
+
+    #[test]
+    fn plans_the_clipboard_step_for_every_policy_and_quit_key() {
+        // `ask` keeps the legacy split: `:wq` prompts, `ZZ` copies.
+        assert_eq!(
+            quit_copy_plan(CopyOnQuit::Ask, WriteQuitKey::Command),
+            QuitCopyPlan::Prompt
+        );
+        assert_eq!(
+            quit_copy_plan(CopyOnQuit::Ask, WriteQuitKey::ZZ),
+            QuitCopyPlan::CopyAndQuit
+        );
+        for key in [WriteQuitKey::Command, WriteQuitKey::ZZ] {
+            assert_eq!(
+                quit_copy_plan(CopyOnQuit::Always, key),
+                QuitCopyPlan::CopyAndQuit
+            );
+            assert_eq!(quit_copy_plan(CopyOnQuit::Never, key), QuitCopyPlan::Quit);
+        }
+    }
 
     #[test]
     fn parses_relative_line_number_commands() {
@@ -2137,6 +2975,50 @@ mod command_tests {
             command_spec_for("set relativenumber!").map(|spec| spec.kind),
             Some(CommandKind::ToggleRelativeLineNumbers)
         );
+    }
+
+    #[test]
+    fn parses_word_diff_commands() {
+        assert_eq!(
+            command_spec_for("set worddiff").map(|spec| spec.kind),
+            Some(CommandKind::SetWordDiff(true))
+        );
+        assert_eq!(
+            command_spec_for("set noworddiff").map(|spec| spec.kind),
+            Some(CommandKind::SetWordDiff(false))
+        );
+        assert_eq!(
+            command_spec_for("set worddiff!").map(|spec| spec.kind),
+            Some(CommandKind::ToggleWordDiff)
+        );
+    }
+
+    #[test]
+    fn parses_minimal_ui_commands() {
+        assert_eq!(
+            command_spec_for("set minimal").map(|spec| spec.kind),
+            Some(CommandKind::SetMinimalUi(true))
+        );
+        assert_eq!(
+            command_spec_for("set nominimal").map(|spec| spec.kind),
+            Some(CommandKind::SetMinimalUi(false))
+        );
+        assert_eq!(
+            command_spec_for("set minimal!").map(|spec| spec.kind),
+            Some(CommandKind::ToggleMinimalUi)
+        );
+    }
+
+    #[test]
+    fn parses_file_command_paths() {
+        assert_eq!(
+            super::file_command_path("file review.md"),
+            Some("review.md")
+        );
+        assert_eq!(super::file_command_path("file   a b.md "), Some("a b.md"));
+        assert_eq!(super::file_command_path("file"), Some(""));
+        assert_eq!(super::file_command_path("files"), None);
+        assert_eq!(super::file_command_path("focus"), None);
     }
 
     #[test]

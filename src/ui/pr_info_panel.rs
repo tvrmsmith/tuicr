@@ -9,6 +9,8 @@ use ratatui::{
 };
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+use unicode_segmentation::UnicodeSegmentation;
+
 use crate::app::{AnnotatedLine, App};
 use crate::forge::traits::{PullRequestCheckStatus, PullRequestInfo, PullRequestReviewStatus};
 use crate::media::{MediaKind, MediaLine, MediaRef, detect::find_media};
@@ -110,6 +112,12 @@ pub(crate) fn pr_info_rows(app: &App) -> Rc<Vec<PrInfoRow>> {
     let Some(info) = app.pr_info.as_ref() else {
         return Rc::default();
     };
+    if app.session.pr_description_reviewed {
+        return Rc::new(vec![PrInfoRow {
+            line: build_collapsed_pr_info_line(info, &app.theme),
+            action: None,
+        }]);
+    }
     let width = pr_info_content_width(app.diff_state.viewport_width);
     let highlighter = app.theme.syntax_highlighter_arc();
     let render = CachedRender::of(app);
@@ -140,6 +148,15 @@ pub(crate) fn pr_info_rows(app: &App) -> Rc<Vec<PrInfoRow>> {
 
 pub fn pr_info_render_height(app: &App) -> usize {
     pr_info_rows(app).len()
+}
+
+/// Single row a reviewed PR description collapses to. The `✓` mirrors the
+/// mark on a reviewed file's header.
+pub fn build_collapsed_pr_info_line(info: &PullRequestInfo, theme: &Theme) -> Line<'static> {
+    section_header_line(
+        theme,
+        format!("═══ ✓ PR #{} {} ", info.details.number, info.details.title),
+    )
 }
 
 pub fn issue_comments_render_height(app: &App) -> usize {
@@ -373,7 +390,7 @@ pub(crate) fn build_pr_info_rows(
         push_blank(&mut rows);
         push_wrapped_line(&mut rows, "Checks".to_string(), content_width);
         for check in &info.checks {
-            push_row(&mut rows, format_check_line(check, content_width, theme));
+            push_row(&mut rows, format_check_line(check, theme));
         }
     }
 
@@ -587,13 +604,14 @@ fn push_row(rows: &mut Vec<PrInfoRow>, line: Line<'static>) {
 }
 
 fn push_section_header(rows: &mut Vec<PrInfoRow>, theme: &Theme, title: String) {
-    push_row(
-        rows,
-        Line::from(vec![
-            Span::styled(title, styles::file_header_style(theme)),
-            Span::styled(HEADER_RULE, styles::file_header_style(theme)),
-        ]),
-    );
+    push_row(rows, section_header_line(theme, title));
+}
+
+fn section_header_line(theme: &Theme, title: String) -> Line<'static> {
+    Line::from(vec![
+        Span::styled(title, styles::file_header_style(theme)),
+        Span::styled(HEADER_RULE, styles::file_header_style(theme)),
+    ])
 }
 
 fn push_wrapped_line(rows: &mut Vec<PrInfoRow>, text: String, width: usize) {
@@ -609,16 +627,10 @@ fn push_blank(rows: &mut Vec<PrInfoRow>) {
     }
 }
 
-fn format_check_line(
-    check: &PullRequestCheckStatus,
-    content_width: usize,
-    theme: &Theme,
-) -> Line<'static> {
+fn format_check_line(check: &PullRequestCheckStatus, theme: &Theme) -> Line<'static> {
+    // The summary stays one span; the outer wrap pass breaks the row.
     let summary = format!("{} {}", check_glyph(check), format_check_summary(check));
-    let mut spans = Vec::new();
-    for chunk in wrap_text(&summary, content_width) {
-        spans.push(Span::raw(chunk));
-    }
+    let mut spans = vec![Span::raw(summary)];
     if let Some(url) = check.url.as_deref().filter(|url| !url.is_empty()) {
         spans.push(Span::raw(" "));
         spans.push(Span::styled(url.to_string(), styles::dim_style(theme)));
@@ -634,20 +646,31 @@ fn wrap_text(text: &str, width: usize) -> Vec<String> {
     let mut current = String::new();
     let mut current_width = 0usize;
     for word in text.split_whitespace() {
-        let word_width = word.chars().count();
-        if current_width == 0 {
+        let word_width = word.width();
+        if current_width > 0 {
+            if current_width + 1 + word_width <= width {
+                current.push(' ');
+                current.push_str(word);
+                current_width += 1 + word_width;
+                continue;
+            }
+            lines.push(std::mem::take(&mut current));
+            current_width = 0;
+        }
+        if word_width <= width {
             current.push_str(word);
             current_width = word_width;
             continue;
         }
-        if current_width + 1 + word_width <= width {
-            current.push(' ');
-            current.push_str(word);
-            current_width += 1 + word_width;
-        } else {
-            lines.push(std::mem::take(&mut current));
-            current.push_str(word);
-            current_width = word_width;
+        // A token wider than the panel (long branch name, URL) spans rows.
+        for grapheme in word.graphemes(true) {
+            let grapheme_width = grapheme.width();
+            if current_width > 0 && current_width + grapheme_width > width {
+                lines.push(std::mem::take(&mut current));
+                current_width = 0;
+            }
+            current.push_str(grapheme);
+            current_width += grapheme_width;
         }
     }
     if !current.is_empty() || lines.is_empty() {
@@ -699,7 +722,7 @@ fn check_glyph(check: &PullRequestCheckStatus) -> &'static str {
         .or(check.status.as_deref())
         .unwrap_or("");
     match outcome {
-        "SUCCESS" | "COMPLETED" if check.conclusion.as_deref() == Some("SUCCESS") => "✓",
+        "SUCCESS" => "✓",
         "FAILURE" | "ERROR" | "TIMED_OUT" | "ACTION_REQUIRED" => "✗",
         "PENDING" | "IN_PROGRESS" | "QUEUED" | "WAITING" => "○",
         _ => "·",
@@ -985,6 +1008,34 @@ mod tests {
                 .iter()
                 .any(|line| { line.contains("https://github.com/owner/repo/actions/runs/1") })
         );
+    }
+
+    #[test]
+    fn should_keep_check_summary_spaces_when_narrow() {
+        let mut info = sample_info();
+        info.checks[0].name = "build and test linux".to_string();
+        info.checks[0].url = None;
+        let rows = build_pr_info_rows(&info, 20, &Theme::dark(), BodyRender::Source);
+        let check = rows
+            .iter()
+            .map(row_text)
+            .find(|text| text.contains("build and test"))
+            .expect("check row");
+        assert_eq!(check, "✓ build and test linux · COMPLETED · SUCCESS");
+    }
+
+    #[test]
+    fn should_wrap_long_tokens_at_grapheme_boundaries() {
+        assert_eq!(
+            wrap_text("日本語👩‍💻末 → main", 5),
+            vec!["日本", "語👩‍💻", "末 →", "main"]
+        );
+    }
+
+    #[test]
+    fn should_wrap_text_by_display_width() {
+        // Two 3-char CJK words are 6 cells each: 13 cells cannot fit in 7.
+        assert_eq!(wrap_text("日本語 日本語", 7), vec!["日本語", "日本語"]);
     }
 
     #[test]

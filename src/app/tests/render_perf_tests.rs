@@ -65,11 +65,13 @@ fn line(idx: usize) -> DiffLine {
         content,
         old_lineno: Some(idx as u32 + 1),
         new_lineno: Some(idx as u32 + 1),
+        raw_content: None,
         highlighted_spans: Some(spans),
+        stage: None,
     }
 }
 
-fn file(path: &str, lines_per_file: usize) -> DiffFile {
+pub(in crate::app) fn file(path: &str, lines_per_file: usize) -> DiffFile {
     let lines: Vec<DiffLine> = (0..lines_per_file).map(line).collect();
     let hunks = vec![DiffHunk {
         header: format!("@@ -1,{lines_per_file} +1,{lines_per_file} @@"),
@@ -93,7 +95,7 @@ fn file(path: &str, lines_per_file: usize) -> DiffFile {
     }
 }
 
-fn app_with(files: Vec<DiffFile>) -> App {
+pub(in crate::app) fn app_with(files: Vec<DiffFile>) -> App {
     let vcs_info = VcsInfo {
         root_path: PathBuf::from("/tmp"),
         head_commit: "head".into(),
@@ -362,11 +364,8 @@ fn large_markdown_diff() -> DiffFile {
     let path = PathBuf::from("docs/large.md");
     let file_patch =
         crate::model::FilePatch::new(Some(path.clone()), Some(path), FileStatus::Modified, patch);
-    let mut files = crate::vcs::diff_parser::parse_file_patches(
-        vec![file_patch],
-        crate::theme::Theme::dark().syntax_highlighter(),
-    )
-    .expect("parse large markdown diff");
+    let mut files = crate::vcs::diff_parser::parse_file_patches(vec![file_patch])
+        .expect("parse large markdown diff");
     let mut file = files.remove(0);
     file.full_text = Some(std::sync::Arc::new(crate::model::FullText {
         old: Some(old_side),

@@ -1,66 +1,45 @@
-use ratatui::{style::Style, text::Span};
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use ratatui::{buffer::CellWidth, style::Style, text::Span};
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
-pub(super) fn truncate_str(s: &str, max_len: usize) -> String {
-    if s.len() <= max_len {
-        s.to_string()
-    } else {
-        let truncate_at = max_len.saturating_sub(3);
-        let end = s
-            .char_indices()
-            .map(|(i, _)| i)
-            .take_while(|&i| i <= truncate_at)
-            .last()
-            .unwrap_or(0);
-        format!("{}...", &s[..end])
+/// Longest prefix of `s` whose display width is at most `budget`, cut on
+/// grapheme boundaries. Per-char widths would count a VS16 emoji as one cell
+/// although terminals draw two.
+pub(super) fn prefix_within_width(s: &str, budget: usize) -> &str {
+    let mut used = 0;
+    let mut end = 0;
+    for g in s.graphemes(true) {
+        let w = g.width();
+        if used + w > budget {
+            break;
+        }
+        used += w;
+        end += g.len();
     }
+    &s[..end]
 }
 
-/// Truncate or pad a string to a specific width
+pub(super) fn truncate_str(s: &str, max_width: usize) -> String {
+    if s.width() <= max_width {
+        return s.to_string();
+    }
+    let kept = prefix_within_width(s, max_width.saturating_sub(3));
+    format!("{kept}...")
+}
+
+/// Truncate or pad a string to exactly `width` display cells, so wide glyphs
+/// (CJK, emoji) do not push the next column out of line. Columns too narrow
+/// for `...` keep only what fits.
 pub(super) fn truncate_or_pad(s: &str, width: usize) -> String {
-    let char_count = s.chars().count();
-    if char_count > width {
-        s.chars().take(width.saturating_sub(3)).collect::<String>() + "..."
-    } else {
-        format!("{s:width$}")
+    let s_width = s.width();
+    if s_width <= width {
+        return format!("{s}{}", " ".repeat(width - s_width));
     }
-}
-
-pub(super) fn truncate_or_pad_pairs_by_chars(
-    pairs: &[(Style, String)],
-    width: usize,
-    base_style: Style,
-) -> Vec<Span<'static>> {
-    let total_chars: usize = pairs.iter().map(|(_, text)| text.chars().count()).sum();
-    let mut result = Vec::new();
-    if total_chars > width {
-        let mut remaining = width.saturating_sub(3);
-        for (style, text) in pairs {
-            if remaining == 0 {
-                break;
-            }
-            let count = text.chars().count();
-            if count <= remaining {
-                result.push(Span::styled(text.clone(), *style));
-                remaining -= count;
-            } else {
-                result.push(Span::styled(
-                    text.chars().take(remaining).collect::<String>(),
-                    *style,
-                ));
-                remaining = 0;
-            }
-        }
-        result.push(Span::styled("...".to_string(), base_style));
-    } else {
-        for (style, text) in pairs {
-            result.push(Span::styled(text.clone(), *style));
-        }
-        if total_chars < width {
-            result.push(Span::styled(" ".repeat(width - total_chars), base_style));
-        }
-    }
-    result
+    let ellipsis = if width < 3 { "" } else { "..." };
+    let kept = prefix_within_width(s, width - ellipsis.len());
+    // A wide glyph that did not fit leaves the cell short; pad it back.
+    let pad = width.saturating_sub(kept.width() + ellipsis.len());
+    format!("{kept}{ellipsis}{}", " ".repeat(pad))
 }
 
 /// Truncate or pad highlighted spans to a specific display width
@@ -78,6 +57,7 @@ pub(super) fn truncate_or_pad_spans(
         // Need to truncate
         let mut result = Vec::new();
         let mut remaining = width.saturating_sub(3); // Reserve space for "..."
+        let mut kept = 0;
 
         for (style, text) in spans {
             if remaining == 0 {
@@ -88,6 +68,7 @@ pub(super) fn truncate_or_pad_spans(
             if text_width <= remaining {
                 result.push(Span::styled(text.clone(), *style));
                 remaining -= text_width;
+                kept += text_width;
             } else {
                 // Truncate this span character by character to fit remaining width
                 let mut truncated = String::new();
@@ -103,12 +84,16 @@ pub(super) fn truncate_or_pad_spans(
                 if !truncated.is_empty() {
                     result.push(Span::styled(truncated, *style));
                 }
+                kept += current_width;
                 remaining = 0;
             }
         }
 
         // Add ellipsis
-        result.push(Span::styled("...".to_string(), base_style));
+        // A wide glyph that did not fit leaves the cell short; keep the row
+        // exactly `width` wide so a column divider after it does not shift.
+        let ellipsis = format!("...{}", " ".repeat(width.saturating_sub(kept + 3)));
+        result.push(Span::styled(ellipsis, base_style));
         result
     } else if total_width < width {
         // Need to pad
@@ -127,6 +112,53 @@ pub(super) fn truncate_or_pad_spans(
             .iter()
             .map(|(style, text)| Span::styled(text.clone(), *style))
             .collect()
+    }
+}
+
+/// A compiled diff search shared by navigation and rendering.
+pub(crate) struct SearchPattern {
+    regex: regex::Regex,
+    literal_folded: Option<String>,
+}
+
+impl SearchPattern {
+    pub(crate) fn new(source: &str) -> Result<Self, regex::Error> {
+        let regex = regex::RegexBuilder::new(source)
+            .case_insensitive(true)
+            .build()?;
+        // Preserve the existing Unicode folding for plain-text searches.
+        // Never fold regex syntax: e.g. \\S and \\s have different meanings.
+        let literal_folded = (!source.contains([
+            '\\', '.', '*', '+', '?', '(', ')', '|', '[', ']', '{', '}', '^', '$',
+        ]))
+        .then(|| fold_for_search(source));
+        Ok(Self {
+            regex,
+            literal_folded,
+        })
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        self.regex.as_str()
+    }
+
+    pub(crate) fn is_match(&self, text: &str) -> bool {
+        match &self.literal_folded {
+            Some(needle) => contains_fold(text, needle),
+            None => self.regex.is_match(text),
+        }
+    }
+
+    fn ranges(&self, text: &str) -> Vec<(usize, usize)> {
+        match &self.literal_folded {
+            Some(needle) => search_match_ranges(text, needle),
+            None => merge_touching_ranges(
+                self.regex
+                    .find_iter(text)
+                    .filter(|m| !m.is_empty())
+                    .map(|m| (m.start(), m.end())),
+            ),
+        }
     }
 }
 
@@ -211,26 +243,42 @@ fn merge_touching_ranges(matches: impl Iterator<Item = (usize, usize)>) -> Vec<(
     ranges
 }
 
-pub(super) fn apply_search_highlight_pairs(
+pub(super) trait SearchMatcher {
+    fn match_ranges(&self, text: &str) -> Vec<(usize, usize)>;
+}
+
+impl SearchMatcher for str {
+    fn match_ranges(&self, text: &str) -> Vec<(usize, usize)> {
+        search_match_ranges(text, self)
+    }
+}
+
+impl SearchMatcher for SearchPattern {
+    fn match_ranges(&self, text: &str) -> Vec<(usize, usize)> {
+        self.ranges(text)
+    }
+}
+
+pub(super) fn apply_search_highlight_pairs<P: SearchMatcher + ?Sized>(
     pairs: &[(Style, String)],
-    needle_lower: &str,
+    pattern: &P,
     highlight: Style,
 ) -> Option<Vec<(Style, String)>> {
     let text: String = pairs.iter().map(|(_, t)| t.as_str()).collect();
-    let ranges = search_match_ranges(&text, needle_lower);
+    let ranges = pattern.match_ranges(&text);
     if ranges.is_empty() {
         return None;
     }
     Some(split_pairs_at_ranges(pairs, ranges, highlight))
 }
 
-pub(super) fn apply_search_highlight_text(
+pub(super) fn apply_search_highlight_text<P: SearchMatcher + ?Sized>(
     text: &str,
     style: Style,
-    needle_lower: &str,
+    pattern: &P,
     highlight: Style,
 ) -> Option<Vec<(Style, String)>> {
-    let ranges = search_match_ranges(text, needle_lower);
+    let ranges = pattern.match_ranges(text);
     if ranges.is_empty() {
         return None;
     }
@@ -241,13 +289,49 @@ pub(super) fn apply_search_highlight_text(
     ))
 }
 
-pub(super) fn apply_search_highlight_spans(
+/// Patch `emphasis` over the byte `ranges` of the pairs' joined text, the
+/// changed words found by `word_diff`. The ranges index `DiffLine::content`,
+/// so pairs whose text does not line up with them are returned unchanged
+/// rather than split mid-character.
+pub(super) fn apply_word_emphasis_pairs(
+    pairs: Vec<(Style, String)>,
+    ranges: &[std::ops::Range<usize>],
+    emphasis: Style,
+) -> Vec<(Style, String)> {
+    let text: String = pairs.iter().map(|(_, t)| t.as_str()).collect();
+    let fits = ranges.iter().all(|r| {
+        r.end <= text.len() && text.is_char_boundary(r.start) && text.is_char_boundary(r.end)
+    });
+    if ranges.is_empty() || !fits {
+        return pairs;
+    }
+    let ranges = ranges.iter().map(|r| (r.start, r.end)).collect();
+    split_pairs_at_ranges(&pairs, ranges, emphasis)
+}
+
+/// `apply_word_emphasis_pairs` over spans.
+pub(super) fn apply_word_emphasis_spans(
     spans: Vec<Span<'static>>,
-    needle_lower: &str,
+    ranges: &[std::ops::Range<usize>],
+    emphasis: Style,
+) -> Vec<Span<'static>> {
+    let pairs = spans
+        .into_iter()
+        .map(|span| (span.style, span.content.into_owned()))
+        .collect();
+    apply_word_emphasis_pairs(pairs, ranges, emphasis)
+        .into_iter()
+        .map(|(style, text)| Span::styled(text, style))
+        .collect()
+}
+
+pub(super) fn apply_search_highlight_spans<P: SearchMatcher + ?Sized>(
+    spans: Vec<Span<'static>>,
+    pattern: &P,
     highlight: Style,
 ) -> Vec<Span<'static>> {
     let text: String = spans.iter().map(|span| span.content.as_ref()).collect();
-    let ranges = search_match_ranges(&text, needle_lower);
+    let ranges = pattern.match_ranges(&text);
     if ranges.is_empty() {
         return spans;
     }
@@ -307,32 +391,161 @@ fn split_pairs_at_ranges(
     out
 }
 
+/// Cells one grapheme cluster takes when ratatui draws it. Tabs count as one
+/// cell, as they always have in `wrap_spans`; other control characters are
+/// not drawn at all.
+fn grapheme_cells(grapheme: &str) -> usize {
+    if grapheme == "\t" {
+        1
+    } else if grapheme.contains(char::is_control) {
+        0
+    } else {
+        usize::from(grapheme.cell_width())
+    }
+}
+
+/// Cells `text` takes when ratatui draws it.
+fn text_cells(text: &str) -> usize {
+    text.graphemes(true).map(grapheme_cells).sum()
+}
+
+/// `text` from char `start` on.
+fn chars_from(text: &str, start: usize) -> &str {
+    let byte = text
+        .char_indices()
+        .nth(start)
+        .map_or(text.len(), |(b, _)| b);
+    &text[byte..]
+}
+
+/// Cell column of char `offset` on a row of `text` that starts at char
+/// `row_start`. An offset inside a grapheme cluster resolves to the start of
+/// that cluster.
+pub(crate) fn col_of_char(text: &str, row_start: usize, offset: usize) -> usize {
+    let mut char_idx = row_start;
+    let mut col = 0;
+    for grapheme in chars_from(text, row_start).graphemes(true) {
+        char_idx += grapheme.chars().count();
+        if char_idx > offset {
+            break;
+        }
+        col += grapheme_cells(grapheme);
+    }
+    col
+}
+
+/// Char offset of the grapheme cluster drawn at cell `col` on the row of
+/// `text` spanning chars `[start, end)`, or `end` past the row's last cell.
+/// Every cell of a wide cluster maps to the cluster's first char.
+pub(crate) fn char_at_col(text: &str, (start, end): (usize, usize), col: usize) -> usize {
+    let mut char_idx = start;
+    let mut cluster_col = 0;
+    for grapheme in chars_from(text, start).graphemes(true) {
+        if char_idx >= end {
+            break;
+        }
+        let cells = grapheme_cells(grapheme);
+        if cells > 0 && col < cluster_col + cells {
+            return char_idx;
+        }
+        cluster_col += cells;
+        char_idx += grapheme.chars().count();
+    }
+    end
+}
+
+/// Char range `[start, end)` of `text` on each row when it is cut every
+/// `width` cells, keeping grapheme clusters whole.
+pub(crate) fn fixed_width_row_char_ranges(text: &str, width: usize) -> Vec<(usize, usize)> {
+    let width = width.max(1);
+    let mut ranges = Vec::new();
+    let (mut start, mut end, mut row_cells) = (0, 0, 0);
+    for grapheme in text.graphemes(true) {
+        let cells = grapheme_cells(grapheme);
+        if row_cells + cells > width && end > start {
+            ranges.push((start, end));
+            start = end;
+            row_cells = 0;
+        }
+        row_cells += cells;
+        end += grapheme.chars().count();
+    }
+    ranges.push((start, end));
+    ranges
+}
+
+/// Char range `[start, end)` of `text` on each row `wrap_spans` breaks it into.
+pub(crate) fn wrapped_row_char_ranges(text: &str, width: usize) -> Vec<(usize, usize)> {
+    let mut start = 0;
+    wrap_spans(&[Span::raw(text)], width)
+        .iter()
+        .map(|row| {
+            let len: usize = row.iter().map(|span| span.content.chars().count()).sum();
+            let range = (start, start + len);
+            start += len;
+            range
+        })
+        .collect()
+}
+
+pub(super) fn wrap_spans_hanging<'a>(
+    spans: &[Span<'a>],
+    content_start: Option<usize>,
+    width: usize,
+) -> Vec<Vec<Span<'a>>> {
+    let Some((gutter, body)) = content_start.and_then(|start| spans.split_at_checked(start)) else {
+        return wrap_spans(spans, width);
+    };
+    let indent: usize = gutter.iter().map(|span| span.content.width()).sum();
+    if indent >= width {
+        return wrap_spans(spans, width);
+    }
+    let mut rows = wrap_spans(body, width - indent);
+    rows[0].splice(0..0, gutter.iter().cloned());
+    for row in &mut rows[1..] {
+        row.insert(0, Span::raw(" ".repeat(indent)));
+    }
+    rows
+}
+
 pub(super) fn wrap_spans<'a>(spans: &[Span<'a>], width: usize) -> Vec<Vec<Span<'a>>> {
+    wrap_spans_lead(spans, 0, width)
+}
+
+/// Like `wrap_spans`, but the first `lead` graphemes (a gutter that flow-wrapping
+/// keeps on the first row) do not count as content: a word that fits a fresh row but
+/// not beside the gutter is broken across rows instead of leaving a gutter-only row.
+pub(super) fn wrap_spans_lead<'a>(
+    spans: &[Span<'a>],
+    lead: usize,
+    width: usize,
+) -> Vec<Vec<Span<'a>>> {
     if width == 0 {
         return vec![spans.to_vec()];
     }
     if spans.is_empty() || spans.iter().all(|s| s.content.is_empty()) {
         return vec![vec![]];
     }
-    let total: usize = spans.iter().map(|s| s.content.width()).sum();
+    let total: usize = spans.iter().map(|s| text_cells(&s.content)).sum();
     if total <= width {
         return vec![spans.to_vec()];
     }
 
     #[derive(Clone, Copy)]
-    struct Item {
-        ch: char,
+    struct Item<'s> {
+        grapheme: &'s str,
         style: Style,
         w: usize,
     }
 
-    fn flush_unit(
-        unit: &mut Vec<Item>,
+    fn flush_unit<'s>(
+        unit: &mut Vec<Item<'s>>,
         unit_w: &mut usize,
-        current: &mut Vec<Item>,
+        current: &mut Vec<Item<'s>>,
         current_w: &mut usize,
-        rows: &mut Vec<Vec<Item>>,
+        rows: &mut Vec<Vec<Item<'s>>>,
         width: usize,
+        lead: usize,
     ) {
         if unit.is_empty() {
             return;
@@ -343,7 +556,13 @@ pub(super) fn wrap_spans<'a>(spans: &[Span<'a>], width: usize) -> Vec<Vec<Span<'
             *unit_w = 0;
             return;
         }
-        if *unit_w <= width {
+        // A row holding only whitespace would be pushed out as a blank row: fill it by
+        // breaking the unit across rows instead, as an over-long word is.
+        let current_is_blank = current
+            .iter()
+            .skip(if rows.is_empty() { lead } else { 0 })
+            .all(|it| it.grapheme == " " || it.grapheme == "\t");
+        if *unit_w <= width && !current_is_blank {
             rows.push(std::mem::take(current));
             *current_w = *unit_w;
             current.append(unit);
@@ -390,14 +609,14 @@ pub(super) fn wrap_spans<'a>(spans: &[Span<'a>], width: usize) -> Vec<Vec<Span<'
     let mut word_w: usize = 0;
 
     for span in spans {
-        for ch in span.content.chars() {
-            let w = UnicodeWidthChar::width(ch).unwrap_or(if ch == '\t' { 1 } else { 0 });
+        for grapheme in span.content.graphemes(true) {
+            let w = grapheme_cells(grapheme);
             let item = Item {
-                ch,
+                grapheme,
                 style: span.style,
                 w,
             };
-            if ch == ' ' || ch == '\t' {
+            if grapheme == " " || grapheme == "\t" {
                 flush_unit(
                     &mut word,
                     &mut word_w,
@@ -405,6 +624,7 @@ pub(super) fn wrap_spans<'a>(spans: &[Span<'a>], width: usize) -> Vec<Vec<Span<'
                     &mut current_w,
                     &mut rows,
                     width,
+                    lead,
                 );
                 let mut ws = vec![item];
                 let mut ws_w = w;
@@ -415,6 +635,7 @@ pub(super) fn wrap_spans<'a>(spans: &[Span<'a>], width: usize) -> Vec<Vec<Span<'
                     &mut current_w,
                     &mut rows,
                     width,
+                    lead,
                 );
             } else {
                 word.push(item);
@@ -429,6 +650,7 @@ pub(super) fn wrap_spans<'a>(spans: &[Span<'a>], width: usize) -> Vec<Vec<Span<'
         &mut current_w,
         &mut rows,
         width,
+        lead,
     );
     if !current.is_empty() || rows.is_empty() {
         rows.push(current);
@@ -441,13 +663,13 @@ pub(super) fn wrap_spans<'a>(spans: &[Span<'a>], width: usize) -> Vec<Vec<Span<'
             let mut cur_style: Option<Style> = None;
             for it in row {
                 match cur_style {
-                    Some(s) if s == it.style => buf.push(it.ch),
+                    Some(s) if s == it.style => buf.push_str(it.grapheme),
                     _ => {
                         if let Some(s) = cur_style {
                             out.push(Span::styled(std::mem::take(&mut buf), s));
                         }
                         cur_style = Some(it.style);
-                        buf.push(it.ch);
+                        buf.push_str(it.grapheme);
                     }
                 }
             }
@@ -491,6 +713,17 @@ mod tests {
     }
 
     #[test]
+    fn should_truncate_vs16_clusters_by_display_width() {
+        // given - 20 clusters of two cells each
+        let s = "\u{26a0}\u{fe0f}".repeat(20);
+        // when
+        let out = truncate_str(&s, 10);
+        // then
+        assert!(out.width() <= 10, "{out:?}");
+        assert!(out.ends_with("..."));
+    }
+
+    #[test]
     fn should_truncate_without_panicking_on_multibyte_chars() {
         // given - the exact string from the bug report
         let s = "Resolve \"SD : Envoi en validation manuelle après 3 rejet de la fiche employé\"";
@@ -498,7 +731,7 @@ mod tests {
         let result = truncate_str(s, 47);
         // then - should not panic and should end with "..."
         assert!(result.ends_with("..."));
-        assert!(result.len() <= 47);
+        assert!(unicode_width::UnicodeWidthStr::width(result.as_str()) <= 47);
     }
 
     #[test]
@@ -508,8 +741,73 @@ mod tests {
         // when
         let result = truncate_str(s, 5);
         // then
-        assert!(result.ends_with("..."));
-        assert!(result.is_char_boundary(result.len()));
+        assert_eq!(result, "éé...");
+        assert!(unicode_width::UnicodeWidthStr::width(result.as_str()) <= 5);
+    }
+
+    #[test]
+    fn should_truncate_or_pad_wide_chars_to_exact_display_width() {
+        // given - titles of two-cell CJK glyphs, one short and one too long
+        let short = "界".repeat(3);
+        let long = "界".repeat(10);
+        // when
+        let padded = truncate_or_pad(&short, 10);
+        let truncated = truncate_or_pad(&long, 10);
+        // then - both take exactly ten cells, the long one with an ellipsis
+        assert_eq!(padded, format!("{short}    "));
+        assert_eq!(truncated, "界界界... ");
+        assert_eq!(truncated.width(), 10);
+    }
+
+    #[test]
+    fn should_not_overrun_columns_too_narrow_for_an_ellipsis() {
+        // given - budgets of zero to two cells
+        // when / then - each result is exactly the budget, with no "..."
+        assert_eq!(truncate_or_pad("abc", 0), "");
+        assert_eq!(truncate_or_pad("abc", 2), "ab");
+        assert_eq!(truncate_or_pad("界界", 1), " ");
+    }
+
+    fn row_texts(rows: &[Vec<Span<'_>>]) -> Vec<String> {
+        rows.iter()
+            .map(|row| row.iter().map(|span| span.content.as_ref()).collect())
+            .collect()
+    }
+
+    #[test]
+    fn should_not_leave_a_blank_row_when_a_word_does_not_fit_after_the_indent() {
+        // given an indented line whose first word fits a fresh row but not what is left
+        let spans = [Span::raw("    abcde")];
+        // when
+        let rows = row_texts(&wrap_spans(&spans, 8));
+        // then the word fills the indent row instead of leaving it blank
+        assert_eq!(rows, vec!["    abcd", "e"]);
+    }
+
+    #[test]
+    fn should_not_emit_a_whitespace_only_row_between_words() {
+        // given a space that lands alone on a row before a word that does not fit beside it
+        let spans = [Span::raw("aaa bbb")];
+        // when
+        let rows = row_texts(&wrap_spans(&spans, 3));
+        // then no row is whitespace-only
+        assert!(rows.iter().all(|row| !row.trim().is_empty()), "{rows:?}");
+        assert_eq!(rows.concat(), "aaa bbb");
+    }
+
+    #[test]
+    fn should_not_leave_a_gutter_only_row_when_the_word_does_not_fit_beside_it() {
+        // given a gutter kept on the first row and a word that fits a fresh row only
+        let spans = [Span::raw("  12 "), Span::raw("abcdefgh")];
+        // when the gutter is declared as lead
+        let rows = row_texts(&wrap_spans_lead(&spans, 5, 10));
+        // then the word fills the rest of the first row
+        assert_eq!(rows, vec!["  12 abcde", "fgh"]);
+        // and without it the first row would hold the gutter alone
+        assert_eq!(
+            row_texts(&wrap_spans(&spans, 10)),
+            vec!["  12 ", "abcdefgh"]
+        );
     }
 
     #[test]
@@ -537,6 +835,45 @@ mod tests {
             total_chars, width,
             "padded spans should have exactly {width} chars, got {total_chars}"
         );
+    }
+
+    #[test]
+    fn should_highlight_regex_matches_across_syntax_spans_and_unicode_boundaries() {
+        let red = Style::default().fg(Color::Red);
+        let blue = Style::default().fg(Color::Blue);
+        let hl = Style::default().bg(Color::Yellow);
+        let pairs = vec![(red, "éfoo".to_string()), (blue, "12 bar34!".to_string())];
+        let pattern = SearchPattern::new(r"(foo|bar)\d+").unwrap();
+        assert!(pattern.is_match("éfoo12 bar34!"));
+        assert_eq!(
+            apply_search_highlight_pairs(&pairs, &pattern, hl).unwrap(),
+            vec![
+                (red, "é".to_string()),
+                (red.patch(hl), "foo".to_string()),
+                (blue.patch(hl), "12".to_string()),
+                (blue, " ".to_string()),
+                (blue.patch(hl), "bar34".to_string()),
+                (blue, "!".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn should_navigate_zero_width_regex_matches_without_painting_empty_ranges() {
+        let pattern = SearchPattern::new(r"^|$").unwrap();
+        assert!(pattern.is_match("hello"));
+        assert!(pattern.ranges("hello").is_empty());
+        let pattern = SearchPattern::new(r"^|foo").unwrap();
+        assert_eq!(pattern.ranges("xfoo"), vec![(1, 4)]);
+    }
+
+    #[test]
+    fn should_preserve_unicode_folding_for_plain_search_patterns() {
+        for (text, query) in [("İstanbul", "i"), ("ΟΔΟΣ", "οδος")] {
+            let pattern = SearchPattern::new(query).unwrap();
+            assert!(pattern.is_match(text));
+            assert!(!pattern.ranges(text).is_empty());
+        }
     }
 
     #[test]
@@ -679,6 +1016,57 @@ mod tests {
     }
 
     #[test]
+    fn should_wrap_body_beside_gutter_with_blank_continuation_gutters() {
+        let green = Style::default().fg(Color::Green);
+        let blue = Style::default().fg(Color::Blue);
+        let gutter = [Span::raw(" 1 "), Span::styled("▌ ", green)];
+        for (body, width, expected) in [
+            (
+                "hello world foo",
+                11,
+                vec![" 1 ▌ hello ", "     world ", "     foo"],
+            ),
+            ("abcdefghij", 9, vec![" 1 ▌ abcd", "     efgh", "     ij"]),
+            ("中文測試", 9, vec![" 1 ▌ 中文", "     測試"]),
+            ("hello", 10, vec![" 1 ▌ hello"]),
+            ("", 10, vec![" 1 ▌ "]),
+        ] {
+            let mut spans = gutter.to_vec();
+            spans.push(Span::styled(body, blue));
+            let rows = wrap_spans_hanging(&spans, Some(gutter.len()), width);
+            let text: Vec<String> = rows
+                .iter()
+                .map(|row| row.iter().map(|span| span.content.as_ref()).collect())
+                .collect();
+            assert_eq!(text, expected);
+            assert_eq!(rows[0][1].style, green);
+            for row in rows {
+                assert!(row.iter().map(|span| span.content.width()).sum::<usize>() <= width);
+                if !body.is_empty() {
+                    assert_eq!(row.last().unwrap().style, blue);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn should_fall_back_to_plain_wrapping() {
+        let spans = [Span::raw(" 1 ▌ "), Span::raw("hello world")];
+        for width in 0..=5 {
+            assert_eq!(
+                wrap_spans_hanging(&spans, Some(1), width),
+                wrap_spans(&spans, width)
+            );
+        }
+        for content_start in [None, Some(3)] {
+            assert_eq!(
+                wrap_spans_hanging(&spans, content_start, 8),
+                wrap_spans(&spans, 8)
+            );
+        }
+    }
+
+    #[test]
     fn should_return_single_row_when_input_fits() {
         let spans = vec![Span::raw("hello")];
         let rows = wrap_spans(&spans, 10);
@@ -772,6 +1160,87 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0][0].content, "中文");
         assert_eq!(rows[1][0].content, "測試");
+    }
+
+    #[test]
+    fn should_wrap_emoji_presentation_sequences_as_two_cells() {
+        // given - U+2764 is one cell on its own; with U+FE0F it is drawn as two
+        let spans = vec![Span::raw("❤\u{FE0F}❤\u{FE0F}")];
+        // when
+        let rows = wrap_spans(&spans, 3);
+        // then
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0][0].content, "❤\u{FE0F}");
+        assert_eq!(rows[1][0].content, "❤\u{FE0F}");
+    }
+
+    #[test]
+    fn should_not_split_zwj_sequences_across_rows() {
+        // given
+        let family = "👨\u{200D}👩\u{200D}👧";
+        let spans = vec![Span::raw(format!("ab{family}"))];
+        // when
+        let rows = wrap_spans(&spans, 3);
+        // then
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0][0].content, "ab");
+        assert_eq!(rows[1][0].content, family);
+    }
+
+    #[test]
+    fn should_map_cells_to_the_grapheme_cluster_drawn_there() {
+        // given - cells: 中 0-1, e+U+0301 2, family 3-4, ❤️ 5-6, x 7
+        let text = "中e\u{301}👨\u{200D}👩\u{200D}👧❤\u{FE0F}x";
+        let total = text.chars().count();
+        // when
+        let offsets: Vec<usize> = (0..9)
+            .map(|col| char_at_col(text, (0, total), col))
+            .collect();
+        // then
+        assert_eq!(offsets, [0, 0, 1, 3, 3, 8, 8, 10, 11]);
+    }
+
+    #[test]
+    fn should_map_cells_relative_to_the_row_start() {
+        // given - the row holds "文測" out of "中文測試"
+        let text = "中文測試";
+        // when
+        let offsets: Vec<usize> = (0..5).map(|col| char_at_col(text, (1, 3), col)).collect();
+        // then
+        assert_eq!(offsets, [1, 1, 2, 2, 3]);
+    }
+
+    #[test]
+    fn should_place_chars_at_the_cell_their_cluster_starts_on() {
+        // given
+        let text = "中e\u{301}👨\u{200D}👩\u{200D}👧❤\u{FE0F}x";
+        // when
+        let cols: Vec<usize> = (0..=11)
+            .map(|offset| col_of_char(text, 0, offset))
+            .collect();
+        // then - offsets inside a cluster resolve to the cluster's first cell
+        assert_eq!(cols, [0, 2, 2, 3, 3, 3, 3, 3, 5, 5, 7, 8]);
+        assert_eq!(col_of_char("中文測試", 2, 4), 4);
+    }
+
+    #[test]
+    fn should_cut_fixed_width_rows_by_cells_without_splitting_clusters() {
+        assert_eq!(fixed_width_row_char_ranges("中文測試", 5), [(0, 2), (2, 4)]);
+        assert_eq!(
+            fixed_width_row_char_ranges("ae\u{301}bc", 2),
+            [(0, 3), (3, 5)]
+        );
+        assert_eq!(fixed_width_row_char_ranges("中", 1), [(0, 1)]);
+        assert_eq!(fixed_width_row_char_ranges("", 4), [(0, 0)]);
+    }
+
+    #[test]
+    fn should_report_wrapped_row_ranges_in_chars_for_wide_text() {
+        assert_eq!(wrapped_row_char_ranges("中文測試", 5), [(0, 2), (2, 4)]);
+        assert_eq!(
+            wrapped_row_char_ranges("ab👨\u{200D}👩\u{200D}👧", 3),
+            [(0, 2), (2, 7)]
+        );
     }
 
     #[test]

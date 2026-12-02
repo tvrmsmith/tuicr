@@ -2,214 +2,21 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::app::InputMode;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Action {
-    // Navigation
-    CursorDown(usize),
-    CursorUp(usize),
-    HalfPageDown,
-    HalfPageUp,
-    PageDown,
-    PageUp,
-    GoToTop,
-    GoToBottom,
-    Digit(u8),
-    NextFile,
-    PrevFile,
-    NextHunk,
-    PrevHunk,
-    NextComment,
-    PrevComment,
-    PendingZCommand,
-    PendingShiftZCommand,
-    PendingLeaderCommand,
-    ScrollLeft(usize),
-    ScrollRight(usize),
-    ScrollViewDown(usize),
-    ScrollViewUp(usize),
-    MouseScrollUp(usize),
-    MouseScrollDown(usize),
+// `Action` moved to `input::action`.
+// This keeps the old `tuicr::input::keybindings::Action` path working.
+pub use crate::input::action::Action;
 
-    // Panel focus
-    ToggleFocus,
-    ToggleFocusReverse,
-    SelectFile,
-
-    // Review actions
-    ToggleReviewed,
-    ToggleHunkReviewed,
-    /// Grouping feedback (`gd-26r.41`): mark the sidebar row under the cursor
-    /// (a group or a file) as wrong.
-    ToggleGroupingMark,
-    AddLineComment,
-    AddFileComment,
-    EditComment,
-    /// Edit the comment at cursor with the text cursor at end (vim `A`).
-    EditCommentAtEnd,
-    PendingDCommand,
-    EditFile,
-    SearchNext,
-    SearchPrev,
-    ClearSearchHighlight,
-
-    // Visual selection mode
-    EnterVisualMode,
-    AddRangeComment,
-
-    // Session
-    Quit,
-    /// Transitional hint for the removed `q`-quits binding: shows a message
-    /// pointing at `:q` instead of quitting. Drop this a few releases after
-    /// the `q` removal has had time to land.
-    QuitHint,
-    ExportToClipboard,
-    /// Copy just the comment under the cursor (`Y`), not the whole review.
-    CopyCommentAtCursor,
-
-    // Mode changes
-    EnterCommandMode,
-    EnterSearchMode,
-    ExitMode,
-    ToggleHelp,
-
-    // Text input
-    InsertChar(char),
-    /// Bracketed-paste payload from the terminal. Carries the full pasted
-    /// string so multi-line / shifted input doesn't get re-interpreted as
-    /// keystrokes (Enter submitting, ':' opening command mode, etc.).
-    Paste(String),
-    DeleteChar,
-    DeleteWord,
-    ClearLine,
-    SubmitInput,
-    CompleteCommand,
-    CompleteCommandReverse,
-    TextCursorLeft,
-    TextCursorRight,
-    TextCursorLineStart,
-    TextCursorLineEnd,
-    TextCursorWordLeft,
-    TextCursorWordRight,
-
-    // Comment type
-    CycleCommentType,
-    CycleCommentTypeReverse,
-
-    // Confirm dialog
-    ConfirmYes,
-    ConfirmNo,
-
-    // Commit selection
-    CommitSelectUp,
-    CommitSelectDown,
-    ToggleCommitSelect,
-    ConfirmCommitSelect,
-    /// Cycle inline commit selector to next individual commit (`)`)
-    CycleCommitNext,
-    /// Cycle inline commit selector to previous individual commit (`(`)
-    CycleCommitPrev,
-
-    // Review target selector
-    /// Switch to the next selector tab (Tab key).
-    TargetSelectorTabNext,
-    /// Switch to the previous selector tab (Shift-Tab).
-    TargetSelectorTabPrev,
-    /// Begin editing the local filter inside the PR tab (`/`).
-    BeginTargetFilter,
-    /// Toggle PR tab between all open PRs and PRs awaiting your review (`r`).
-    TogglePrReviewRequestedFilter,
-
-    // Submit resolver
-    /// Move resolver cursor down (`j` / Down).
-    SubmitResolverDown,
-    /// Move resolver cursor up (`k` / Up).
-    SubmitResolverUp,
-    /// Toggle the action for the row under the resolver cursor (Enter).
-    SubmitResolverToggle,
-    /// Advance from resolver to final confirmation (`s`).
-    SubmitResolverAdvance,
-    /// Reload the PR in submit confirm (`r`, only when stale-head warning is
-    /// active). Currently triggers the same path as `:e`.
-    SubmitReloadPr,
-
-    // Submit action picker (bare `:submit`)
-    /// Move action-picker cursor down (`j` / Down).
-    SubmitPickerDown,
-    /// Move action-picker cursor up (`k` / Up).
-    SubmitPickerUp,
-    /// Confirm the picker selection (Enter).
-    SubmitPickerConfirm,
-
-    ToggleExpand,
-    ExpandAll,
-    CollapseAll,
-    SelectFileFull,
-
-    // File tree filters (only produced while the file tree is focused, see
-    // `map_file_tree_mode`)
-    /// `i` — open the include-regex prompt.
-    FileTreeFilterInclude,
-    /// `e` — open the exclude-regex prompt.
-    FileTreeFilterExclude,
-    /// `I` — drop the include filter.
-    FileTreeClearInclude,
-    /// `E` — drop the exclude filter.
-    FileTreeClearExclude,
-    /// `/` — open the file-tree search prompt.
-    FileTreeSearch,
-
-    /// `/` inside the theme picker — open its filter prompt.
-    ThemePickerFilter,
-    // Grouping feedback prompt (`gd-26r.42`). Focus-agnostic: what a key
-    // means depends on which field has focus, and only the handler knows
-    // that, so these carry the key's shape (Tab, a char, an arrow) rather
-    // than its meaning. `map_grouping_feedback_mode` produces them;
-    // `handle_grouping_feedback_action` in `src/handler.rs` resolves them.
-    /// Tab — focus the next field.
-    FeedbackTab,
-    /// Shift-Tab — focus the previous field.
-    FeedbackBackTab,
-    /// Enter — submit, from any field.
-    FeedbackSubmit,
-    /// Esc — skip, from any field.
-    FeedbackSkip,
-    /// A printable character. Verdict focused: `1`/`2`/`3` set the verdict,
-    /// `h`/`l` move it. Tags focused: `j`/`k` move the cursor, ` ` toggles.
-    /// Note focused: inserted literally.
-    FeedbackChar(char),
-    /// Down arrow — move the tag cursor down (Tags focus only).
-    FeedbackNext,
-    /// Up arrow — move the tag cursor up (Tags focus only).
-    FeedbackPrev,
-    /// Left arrow — move the verdict left (Verdict focus) or the note
-    /// cursor left (Note focus).
-    FeedbackLeft,
-    /// Right arrow — move the verdict right (Verdict focus) or the note
-    /// cursor right (Note focus).
-    FeedbackRight,
-    /// Backspace — delete the character before the note cursor.
-    FeedbackBackspace,
-    /// Ctrl-W — delete the word before the note cursor.
-    FeedbackDeleteWord,
-
-    // Media viewer (`gd-lc6.1`)
-    /// `→` / `l` — next media item, or pan right while zoomed.
-    MediaRight,
-    /// `←` / `h` — previous media item, or pan left while zoomed.
-    MediaLeft,
-    /// `↑` / `k` — pan up while zoomed.
-    MediaUp,
-    /// `↓` / `j` — pan down while zoomed.
-    MediaDown,
-    /// `z` — toggle between fit and 1:1.
-    MediaZoom,
-    /// `o` — open the current media item with the external opener.
-    MediaOpenExternal,
-    /// `Esc` / `q` — close the media viewer.
-    MediaClose,
-
-    // No-op
-    None,
+/// Keys that mean the same thing in every input mode.
+///
+/// `main.rs` checks this before any per-mode map, so a binding here also
+/// works while typing a comment, a `:` command, a search, or a filter, and in
+/// the vim comment editor. Anything else maps to `Action::None`.
+pub fn map_global_key(key: KeyEvent) -> Action {
+    match (key.code, key.modifiers) {
+        // Like vim and less. Raw 0x0C reaches crossterm as Char('l') + CONTROL.
+        (KeyCode::Char('l'), KeyModifiers::CONTROL) => Action::Redraw,
+        _ => Action::None,
+    }
 }
 
 pub fn map_key_to_action(key: KeyEvent, mode: InputMode, leader_key: char) -> Action {
@@ -240,6 +47,7 @@ pub fn map_key_to_action_with_q_quits(
         InputMode::SubmitConfirm => map_submit_confirm_mode(key),
         InputMode::SubmitActionPicker => map_submit_action_picker_mode_with_q_quits(key, q_quits),
         InputMode::ThemePicker => map_theme_picker_mode(key),
+        InputMode::FilePicker => map_file_picker_mode(key),
         InputMode::GroupingFeedback => map_grouping_feedback_mode(key),
         InputMode::MediaViewer => map_media_viewer_mode(key),
     }
@@ -447,6 +255,8 @@ fn map_comment_mode(key: KeyEvent) -> Action {
         {
             Action::TextCursorLineEnd
         }
+        (KeyCode::Up, KeyModifiers::NONE) => Action::TextCursorUp,
+        (KeyCode::Down, KeyModifiers::NONE) => Action::TextCursorDown,
         (KeyCode::Left, KeyModifiers::NONE) => Action::TextCursorLeft,
         (KeyCode::Right, KeyModifiers::NONE) => Action::TextCursorRight,
         // Editing
@@ -501,6 +311,7 @@ fn map_summary_mode(key: KeyEvent) -> Action {
         (KeyCode::Char('j') | KeyCode::Down, KeyModifiers::NONE) => Action::CursorDown(1),
         (KeyCode::Char('k') | KeyCode::Up, KeyModifiers::NONE) => Action::CursorUp(1),
         (KeyCode::Enter, KeyModifiers::NONE) => Action::SubmitInput,
+        (KeyCode::Char('d'), KeyModifiers::NONE) => Action::PendingDCommand,
         (KeyCode::Char('d'), KeyModifiers::CONTROL) => Action::HalfPageDown,
         (KeyCode::Char('u'), KeyModifiers::CONTROL) => Action::HalfPageUp,
         (KeyCode::Char('f'), KeyModifiers::CONTROL) => Action::PageDown,
@@ -576,6 +387,9 @@ fn map_commit_select_mode_with_q_quits(key: KeyEvent, q_quits: bool) -> Action {
         (KeyCode::BackTab, _) => Action::TargetSelectorTabPrev,
         (KeyCode::Char('/'), _) => Action::BeginTargetFilter,
         (KeyCode::Char('r'), KeyModifiers::NONE) => Action::TogglePrReviewRequestedFilter,
+        // Sessions-tab only; the other tabs ignore these in their dispatch.
+        (KeyCode::Char('a'), KeyModifiers::NONE) => Action::SessionsTabToggleShowEmpty,
+        (KeyCode::Char('d'), KeyModifiers::NONE) => Action::PendingDCommand,
         _ => Action::None,
     }
 }
@@ -654,6 +468,31 @@ fn map_theme_picker_mode(key: KeyEvent) -> Action {
     }
 }
 
+/// Navigation key map for `InputMode::FilePicker` while no `/` filter draft
+/// is open. `main.rs` routes to `map_file_picker_filter_mode` instead when
+/// `App::file_picker_filtering()` is true.
+fn map_file_picker_mode(key: KeyEvent) -> Action {
+    match (key.code, key.modifiers) {
+        (KeyCode::Esc, KeyModifiers::NONE) => Action::ExitMode,
+        (KeyCode::Enter, KeyModifiers::NONE) => Action::SubmitInput,
+        (KeyCode::Char('j') | KeyCode::Down, KeyModifiers::NONE) => Action::CursorDown(1),
+        (KeyCode::Char('k') | KeyCode::Up, KeyModifiers::NONE) => Action::CursorUp(1),
+        (KeyCode::Char('/'), KeyModifiers::NONE) => Action::FilePickerFilter,
+        _ => Action::None,
+    }
+}
+
+/// Key map used while the file picker's `/` filter draft is open: the theme
+/// picker's text prompt, plus `↑`/`↓` to move the selection, since letters
+/// are text here.
+pub fn map_file_picker_filter_mode(key: KeyEvent) -> Action {
+    match (key.code, key.modifiers) {
+        (KeyCode::Down, KeyModifiers::NONE) => Action::CursorDown(1),
+        (KeyCode::Up, KeyModifiers::NONE) => Action::CursorUp(1),
+        _ => map_theme_picker_filter_mode(key),
+    }
+}
+
 /// Key map used while the theme picker's `/` filter draft is open. This is a
 /// sub-state of `InputMode::ThemePicker`; `main.rs` routes here when
 /// `App::theme_picker_filtering()` is true, mirroring
@@ -704,7 +543,14 @@ fn map_visual_mode_with_q_quits(key: KeyEvent, q_quits: bool) -> Action {
         // Extend selection
         (KeyCode::Char('j') | KeyCode::Down, KeyModifiers::NONE) => Action::CursorDown(1),
         (KeyCode::Char('k') | KeyCode::Up, KeyModifiers::NONE) => Action::CursorUp(1),
+        (KeyCode::Char('d'), KeyModifiers::CONTROL) => Action::HalfPageDown,
+        (KeyCode::Char('u'), KeyModifiers::CONTROL) => Action::HalfPageUp,
+        (KeyCode::Char('f'), KeyModifiers::CONTROL) => Action::PageDown,
+        (KeyCode::Char('b'), KeyModifiers::CONTROL) => Action::PageUp,
+        (KeyCode::PageDown, KeyModifiers::NONE) => Action::PageDown,
+        (KeyCode::PageUp, KeyModifiers::NONE) => Action::PageUp,
         (KeyCode::Char('c'), KeyModifiers::NONE) => Action::AddRangeComment,
+        (KeyCode::Char('s'), KeyModifiers::NONE) => Action::AddRangeSuggestion,
         (KeyCode::Enter, KeyModifiers::NONE) => Action::AddRangeComment,
         (KeyCode::Char('y'), KeyModifiers::NONE) => Action::ExportToClipboard,
         (KeyCode::Esc, KeyModifiers::NONE) => Action::ExitMode,
@@ -1069,6 +915,95 @@ mod tests {
     }
 
     #[test]
+    fn should_map_ctrl_l_to_redraw() {
+        let ctrl_l = KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL);
+        assert_eq!(map_global_key(ctrl_l), Action::Redraw);
+    }
+
+    #[test]
+    fn should_leave_other_l_chords_to_the_mode_maps() {
+        // Plain `l` scrolls right, and AltGr text (CONTROL | ALT) must still
+        // reach the text inputs.
+        assert_eq!(map_global_key(key(KeyCode::Char('l'))), Action::None);
+        assert_eq!(map_global_key(key_shift('L')), Action::None);
+        assert_eq!(
+            map_global_key(KeyEvent::new(
+                KeyCode::Char('l'),
+                KeyModifiers::CONTROL | KeyModifiers::ALT
+            )),
+            Action::None
+        );
+        assert_eq!(
+            map_global_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL)),
+            Action::None
+        );
+    }
+
+    #[test]
+    fn summary_delete_prefix_preserves_scroll_and_navigation() {
+        assert_eq!(
+            map_summary_mode(key(KeyCode::Char('d'))),
+            Action::PendingDCommand
+        );
+        assert_eq!(
+            map_summary_mode(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL)),
+            Action::HalfPageDown
+        );
+        assert_eq!(map_summary_mode(key(KeyCode::Esc)), Action::ExitMode);
+        assert_eq!(
+            map_summary_mode(key(KeyCode::Char('j'))),
+            Action::CursorDown(1)
+        );
+        assert_eq!(map_summary_mode(key(KeyCode::Enter)), Action::SubmitInput);
+    }
+    #[test]
+    fn should_not_bind_ctrl_l_in_any_mode_map() {
+        // `map_global_key` runs first, so a per-mode Ctrl-l binding would be
+        // dead code. Comment mode is left out: its catch-all arm inserts any
+        // modified char, which the global check preempts.
+        let ctrl_l = KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL);
+        assert_eq!(map_normal_mode(ctrl_l, DEFAULT_LEADER_KEY), Action::None);
+        assert_eq!(map_file_tree_mode(ctrl_l, DEFAULT_LEADER_KEY), Action::None);
+        assert_eq!(map_command_mode(ctrl_l), Action::None);
+        assert_eq!(map_search_mode(ctrl_l), Action::None);
+        assert_eq!(map_help_mode(ctrl_l), Action::None);
+        assert_eq!(map_summary_mode(ctrl_l), Action::None);
+        assert_eq!(map_visual_mode(ctrl_l), Action::None);
+        assert_eq!(map_commit_select_mode(ctrl_l), Action::None);
+        assert_eq!(map_file_tree_prompt_mode(ctrl_l), Action::None);
+        assert_eq!(map_target_filter_mode(ctrl_l), Action::None);
+        assert_eq!(map_theme_picker_mode(ctrl_l), Action::None);
+        assert_eq!(map_theme_picker_filter_mode(ctrl_l), Action::None);
+        assert_eq!(map_file_picker_mode(ctrl_l), Action::None);
+        assert_eq!(map_file_picker_filter_mode(ctrl_l), Action::None);
+    }
+
+    #[test]
+    fn should_map_file_picker_navigation_keys() {
+        let map = |k| map_key_to_action(k, InputMode::FilePicker, DEFAULT_LEADER_KEY);
+        assert_eq!(map(key(KeyCode::Char('j'))), Action::CursorDown(1));
+        assert_eq!(map(key(KeyCode::Down)), Action::CursorDown(1));
+        assert_eq!(map(key(KeyCode::Char('k'))), Action::CursorUp(1));
+        assert_eq!(map(key(KeyCode::Up)), Action::CursorUp(1));
+        assert_eq!(map(key(KeyCode::Char('/'))), Action::FilePickerFilter);
+        assert_eq!(map(key(KeyCode::Enter)), Action::SubmitInput);
+        assert_eq!(map(key(KeyCode::Esc)), Action::ExitMode);
+        // Other letters are not text until `/` opens the filter draft.
+        assert_eq!(map(key(KeyCode::Char('x'))), Action::None);
+    }
+
+    #[test]
+    fn should_type_letters_but_move_with_arrows_in_the_file_picker_filter() {
+        let map = map_file_picker_filter_mode;
+        assert_eq!(map(key(KeyCode::Char('j'))), Action::InsertChar('j'));
+        assert_eq!(map(key(KeyCode::Char('k'))), Action::InsertChar('k'));
+        assert_eq!(map(key(KeyCode::Down)), Action::CursorDown(1));
+        assert_eq!(map(key(KeyCode::Up)), Action::CursorUp(1));
+        assert_eq!(map(key(KeyCode::Enter)), Action::SubmitInput);
+        assert_eq!(map(key(KeyCode::Esc)), Action::ExitMode);
+    }
+
+    #[test]
     fn should_keep_ctrl_editing_chords_out_of_the_altgr_arm() {
         // The AltGr arm must not swallow the Ctrl-only editing chords, which
         // arrive without ALT set.
@@ -1170,8 +1105,9 @@ mod tests {
 
     #[test]
     fn should_keep_semicolon_as_default_leader() {
+        assert_eq!(DEFAULT_LEADER_KEY, ';');
         let action = map_key_to_action(
-            key(KeyCode::Char(DEFAULT_LEADER_KEY)),
+            key(KeyCode::Char(';')),
             InputMode::Normal,
             DEFAULT_LEADER_KEY,
         );

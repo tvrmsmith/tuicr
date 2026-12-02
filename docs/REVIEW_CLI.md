@@ -60,6 +60,11 @@ standing in its checkout or passing `--repo slatedb/slatedb` — surfaces them.
 `list` emits a usable slug for each; pass a PR slug to `--session` to read or
 annotate it (no `--repo` needed, since PR slugs are self-contained).
 
+A PR slug names the forge's default host (`gh:` is github.com) implicitly. A PR
+session on any other host (a GitHub Enterprise server, a self-hosted GitLab,
+and always Gerrit) is listed and resolved with an `@<host>` suffix, e.g.
+`gh:owner/repo/pr/42@ghe.example.com`; a hostless slug never reaches it.
+
 ```bash
 # from anywhere:
 tuicr review list --repo slatedb/slatedb
@@ -76,6 +81,21 @@ tuicr review list --repo dev.azure.com/myorg/myproject/_git/myrepo
 tuicr review list --repo git@ssh.dev.azure.com:v3/myorg/myproject/myrepo
 #   -> [ ..., { "slug": "az:myorg/myproject/myrepo/pr/123", "kind": "pr", ... } ]
 ```
+
+GitLab groups nest the same way, so a repo under `group/subgroup` has
+`group/subgroup` as its owner:
+
+```bash
+tuicr review list --repo https://gitlab.com/org/team/svc
+tuicr review list --repo git@gitlab.com:org/team/svc.git
+#   -> [ ..., { "slug": "gl:org/team/svc/pr/123", "kind": "pr", ... } ]
+```
+
+The `forge:<host>/<owner>/<repo>` form is the path tuicr stores for PR sessions
+and keeps every owner segment, so `forge:dev.azure.com/myorg/myproject/myrepo`
+and `forge:gerrit.example.org/a/tools` (owner `a`) select exactly that repo.
+A path whose repo segment is empty (`forge:host/owner/.git`) is not a valid
+selector.
 
 `--repo` for `add` / `comments` is only consulted when resolving a *local*
 slug; PR slugs and JSON paths ignore it.
@@ -137,7 +157,9 @@ tuicr review delete --session agavra/tuicr@main/worktree --comment-id <id>
 ```
 
 The id is the `id` field reported by `tuicr review comments`. Deleting a
-comment that does not exist is an error.
+comment that does not exist is an error. Only local drafts can be deleted: a
+comment already pushed to the forge is refused with `Comment already pushed to
+<forge> — read only in tuicr`.
 
 Clear every comment in a session:
 
@@ -153,6 +175,10 @@ tuicr review clear --session agavra/tuicr@main/worktree
 
 All three commands remove the session itself once nothing is left — no
 comments and no review marks — the same cleanup the TUI performs on exit.
+A session open in a running tuicr is kept, so an agent can empty it and keep
+adding to it while the TUI watches. If the TUI created that session it removes
+it on exit when still empty; otherwise the empty session stays behind, hidden
+on the Sessions tab (`a` shows it, `dd` deletes it).
 
 ## JSON Input
 
@@ -207,6 +233,11 @@ Target types:
 - `line`
 - `line_range` or `range`
 
+Inside `target`, `kind` is accepted as an alias for `type`, and `-` is read as `_`, so
+`"kind": "line-range"` works. When `type` is omitted it is inferred from the
+fields present: no `file` means `review`, `file` alone means `file`, a `line` or
+`start_line` means `line`, and an added `end_line` means `line_range`.
+
 ## Output
 
 `list` returns a JSON array:
@@ -218,7 +249,7 @@ Target types:
     "kind": "local",
     "head_sha": null,
     "path": "/Users/alice/Library/Application Support/tuicr/reviews/sessions/9f6c1b3e09a54e2a.json",
-    "updated_at": "2026-05-22T17:20:00Z",
+    "updated_at": "2026-05-22T17:20:00.123456+00:00",
     "comment_count": 1,
     "reviewed_count": 0,
     "file_count": 3,
@@ -242,7 +273,7 @@ PR slug:
     "kind": "pr",
     "head_sha": "43e3566924690c06a45b2177b4dd2df59a0f09c6",
     "path": "/Users/alice/Library/Application Support/tuicr/reviews/sessions/172e168db0d525e5.json",
-    "updated_at": "2026-05-22T17:20:00Z",
+    "updated_at": "2026-05-22T17:20:00.123456+00:00",
     "comment_count": 0,
     "reviewed_count": 0,
     "file_count": 12,
@@ -282,14 +313,36 @@ under its own batch numbering.
     "comment_type": "issue",
     "author": "alice",
     "lifecycle_state": "local_draft",
-    "created_at": "2026-05-22T17:20:00Z",
+    "created_at": "2026-05-22T17:20:00.123456+00:00",
     "released_in": 1,
     "content": "Handle the empty case here."
   }
 ]
 ```
 
-`add` echoes the same shape for the comment it just created.
+`add` returns the new comment as a single object with the same fields as one
+`comments` entry (not an array).
+
+`delete` returns the id it removed:
+
+```json
+{
+  "deleted": "79c9b3e1-0a7a-4efe-9d43-f7085d7c1a82"
+}
+```
+
+`clearc` and `clear` return how many comments they removed and how many files
+lost review marks (`unreviewed` is always `0` for `clearc`):
+
+```json
+{
+  "cleared": 3,
+  "unreviewed": 1
+}
+```
+
+Timestamps are RFC 3339 in UTC with a `+00:00` offset and, when nonzero,
+sub-second digits.
 
 `author` is the name the comment was written under: `user` for the human by
 default, whatever `--username` was passed for an agent. `in_reply_to` is the id

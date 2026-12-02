@@ -134,8 +134,7 @@ fn file_patch(path: &str, status: FileStatus, patch: &str) -> FilePatch {
 
 /// Parses patches the way the real loaders do, so hunk lines carry syntect spans.
 fn parse(patches: Vec<FilePatch>) -> Vec<DiffFile> {
-    crate::vcs::diff_parser::parse_file_patches(patches, Theme::dark().syntax_highlighter())
-        .expect("parse fixture patches")
+    crate::vcs::diff_parser::parse_file_patches(patches).expect("parse fixture patches")
 }
 
 /// `files` with `text` attached to the guide, as a loader leaves it.
@@ -843,6 +842,7 @@ fn guide_repository() -> crate::forge::traits::ForgeRepository {
 
 fn guide_summary() -> crate::forge::traits::PullRequestSummary {
     crate::forge::traits::PullRequestSummary {
+        last_commit_at: None,
         repository: guide_repository(),
         number: 42,
         title: "Guide".to_string(),

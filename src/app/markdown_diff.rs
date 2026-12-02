@@ -287,6 +287,16 @@ fn spans_for_hunks(file: &DiffFile, sides: &RenderedSides) -> Option<Vec<Vec<Row
 }
 
 impl App {
+    /// Whether `file`'s diff lines show rendered markdown rows rather than
+    /// their source text, so offsets into the source don't land on them.
+    pub(crate) fn shows_rendered_markdown(&self, file: &DiffFile) -> bool {
+        self.render_markdown_diffs
+            && self
+                .markdown_diff_cache
+                .files
+                .contains_key(file.display_path())
+    }
+
     /// With `render_markdown_diffs` on, replaces each markdown diff line's
     /// `highlighted_spans` with its rendered row, and sets each expanded
     /// line's to its new-side row. A file that cannot render keeps its

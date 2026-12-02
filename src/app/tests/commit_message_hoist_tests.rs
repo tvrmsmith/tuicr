@@ -61,6 +61,8 @@ fn file(path: &str) -> DiffFile {
     let hunks = vec![DiffHunk {
         header: "@@ -1,1 +1,1 @@".to_string(),
         lines: vec![DiffLine {
+            raw_content: None,
+            stage: None,
             origin: LineOrigin::Context,
             content: "line".to_string(),
             old_lineno: Some(1),

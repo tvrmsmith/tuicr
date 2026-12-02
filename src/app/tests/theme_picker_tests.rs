@@ -1,6 +1,6 @@
 use crate::app::*;
 use crate::handler::handle_theme_picker_action;
-use crate::input::keybindings::Action;
+use crate::input::Action;
 use crate::model::{DiffFile, DiffHunk, DiffLine, FileStatus, LineOrigin};
 use crate::vcs::traits::{VcsBackend, VcsInfo, VcsType};
 use ratatui::style::{Color, Style};
@@ -54,10 +54,12 @@ fn diff_file_with_marker_bg(path: &str, marker_bg: Color) -> DiffFile {
             content: "let x = 1;".to_string(),
             old_lineno: None,
             new_lineno: Some(1),
+            raw_content: None,
             highlighted_spans: Some(vec![(
                 Style::default().bg(marker_bg),
                 "let x = 1;".to_string(),
             )]),
+            stage: None,
         }],
         old_start: 1,
         old_count: 0,
@@ -148,6 +150,104 @@ fn navigation_previews_theme_live() {
     assert_eq!(app.theme_picker.selected(), 1);
     assert_eq!(app.theme_picker.selected_name(), Some("light"));
     assert_ne!(app.theme.panel_bg, dark_panel_bg);
+}
+
+#[test]
+fn session_theme_announcement_does_not_overwrite_a_syntax_theme_fallback_warning() {
+    let mut app = app();
+    let warning = "Failed to load syntax theme; using bundled syntax theme";
+    app.set_warning(warning);
+
+    app.announce_session_theme("local-teal");
+
+    let message = app.message.expect("syntax theme fallback warning");
+    assert_eq!(message.message_type, MessageType::Warning);
+    assert_eq!(message.content, warning);
+}
+
+#[test]
+fn confirming_an_unresolvable_row_keeps_the_original_theme_and_does_not_announce() {
+    let mut app = app();
+    app.theme = crate::theme::Theme::light();
+    app.enter_theme_picker_mode();
+    app.theme_picker.candidates = vec!["no-such-theme-xyz".to_string()];
+    app.theme_picker.select(0);
+
+    app.confirm_theme_picker();
+
+    assert_eq!(app.theme.panel_bg, crate::theme::Theme::light().panel_bg);
+    let message = app.message.expect("error message");
+    assert_eq!(message.message_type, MessageType::Error);
+    assert!(!message.content.starts_with("Theme:"));
+}
+
+#[test]
+fn cancelling_picker_restores_the_message_that_was_visible_before_preview() {
+    let mut app = app();
+    app.set_message("Message before opening picker");
+    let original_message = app.message.clone();
+    app.enter_theme_picker_mode();
+    app.show_theme_preview_warnings(&[
+        "Failed to load syntax theme; using bundled syntax theme".to_string()
+    ]);
+
+    app.cancel_theme_picker();
+
+    assert_eq!(app.message, original_message);
+}
+
+#[test]
+fn cancelling_picker_clears_a_fallback_warning_when_no_message_was_present() {
+    let mut app = app();
+    assert!(app.message.is_none());
+    app.enter_theme_picker_mode();
+    app.show_theme_preview_warnings(&[
+        "Failed to load syntax theme; using bundled syntax theme".to_string()
+    ]);
+
+    app.cancel_theme_picker();
+
+    assert!(app.message.is_none());
+}
+
+#[test]
+fn session_theme_announcement_replaces_unrelated_warning() {
+    let mut app = app();
+    app.set_warning("An unrelated warning");
+
+    app.announce_session_theme("light");
+
+    let message = app.message.expect("session theme announcement");
+    assert_eq!(message.message_type, MessageType::Info);
+    assert!(message.content.starts_with("Theme: light"));
+}
+
+#[test]
+fn picker_preview_prefers_syntax_theme_warnings_over_other_theme_warnings() {
+    let mut app = app();
+    let warnings = vec![
+        "Warning: Unknown local theme key 'extra'".to_string(),
+        "Warning: Invalid syntax_theme; using bundled syntax theme".to_string(),
+    ];
+
+    app.show_theme_preview_warnings(&warnings);
+
+    let message = app.message.expect("syntax theme fallback warning");
+    assert_eq!(message.message_type, MessageType::Warning);
+    assert_eq!(message.content, warnings[1]);
+}
+
+#[test]
+fn warning_free_picker_preview_clears_stale_syntax_fallback_warning() {
+    let mut app = app();
+    app.set_warning("Invalid syntax_theme; using bundled syntax theme");
+
+    app.show_theme_preview_warnings(&[]);
+    app.announce_session_theme("light");
+
+    let message = app.message.expect("session theme announcement");
+    assert_eq!(message.message_type, MessageType::Info);
+    assert!(message.content.starts_with("Theme: light"));
 }
 
 #[test]
@@ -360,4 +460,111 @@ fn confirm_rehighlights_every_loaded_file_not_just_the_visible_one() {
 
     assert_eq!(addition_bg(&app.diff_files[0]), Some(chosen_syntax_add_bg));
     assert_eq!(addition_bg(&app.diff_files[1]), Some(chosen_syntax_add_bg));
+}
+
+#[test]
+fn selection_marker_follows_the_theme_and_cancel_restores_it() {
+    let mut app = app();
+    let marker = Color::Rgb(36, 45, 56);
+    app.theme.selection_marker = Some(marker);
+    app.enter_theme_picker_mode();
+    app.move_theme_picker_selection(1); // light has no marker override
+    assert_eq!(app.theme.selection_marker, None);
+    app.cancel_theme_picker();
+    assert_eq!(app.theme.selection_marker, Some(marker));
+
+    app.enter_theme_picker_mode();
+    app.move_theme_picker_selection(1);
+    app.confirm_theme_picker();
+    assert_eq!(app.theme.selection_marker, None);
+    app.theme.selection_marker = Some(marker);
+    app.apply_theme("github-dark");
+    assert_eq!(app.theme.selection_marker, None);
+}
+
+#[test]
+fn should_paste_into_the_filter_draft_as_one_line() {
+    let mut app = app();
+    app.enter_theme_picker_mode();
+    handle_theme_picker_action(&mut app, Action::ThemePickerFilter);
+
+    crate::handler::handle_paste(&mut app, "da\nrk".into());
+
+    assert_eq!(app.theme_picker.draft.as_deref(), Some("dark"));
+}
+
+#[test]
+fn should_drop_carriage_returns_when_pasting_into_the_filter_draft() {
+    let mut app = app();
+    app.enter_theme_picker_mode();
+    handle_theme_picker_action(&mut app, Action::ThemePickerFilter);
+
+    crate::handler::handle_paste(&mut app, "da\r\nr\rk".into());
+
+    assert_eq!(app.theme_picker.draft.as_deref(), Some("dark"));
+}
+
+#[test]
+fn confirming_without_navigating_applies_the_selected_theme() {
+    let mut app = app();
+    app.theme = crate::theme::Theme::light();
+    app.enter_theme_picker_mode();
+    assert_eq!(app.theme_picker.selected_name(), Some("dark"));
+
+    handle_theme_picker_action(&mut app, Action::SubmitInput);
+
+    assert_eq!(app.theme.panel_bg, crate::theme::Theme::dark().panel_bg);
+}
+
+#[test]
+fn runtime_theme_changes_keep_transparent_background() {
+    let mut app = app();
+    app.transparent_background = true;
+    app.theme = crate::theme::Theme::dark().with_transparent_background();
+
+    app.apply_theme("light");
+    assert_eq!(app.theme.panel_bg, Color::Reset);
+
+    app.enter_theme_picker_mode();
+    handle_theme_picker_action(&mut app, Action::CursorDown(1));
+    assert_eq!(app.theme.panel_bg, Color::Reset);
+    handle_theme_picker_action(&mut app, Action::SubmitInput);
+    assert_eq!(app.theme.panel_bg, Color::Reset);
+}
+
+#[test]
+fn runtime_theme_changes_are_opaque_when_transparency_is_off() {
+    let mut app = app();
+    app.apply_theme("light");
+    assert_eq!(app.theme.panel_bg, crate::theme::Theme::light().panel_bg);
+}
+
+#[test]
+fn failed_confirm_after_preview_restores_original_theme_and_cached_syntax() {
+    let mut app = app_with_files(vec![
+        diff_file_with_marker_bg("a.rs", MARKER_BG),
+        diff_file_with_marker_bg("b.rs", MARKER_BG),
+    ]);
+    app.diff_state.current_file_idx = 0;
+    let original_panel_bg = app.theme.panel_bg;
+    let original_add_bg = app.theme.syntax_add_bg;
+    app.enter_theme_picker_mode();
+    handle_theme_picker_action(&mut app, Action::CursorDown(1));
+    assert_eq!(app.theme_picker.selected_name(), Some("light"));
+    assert_ne!(app.theme.panel_bg, original_panel_bg);
+
+    // The previewed row vanishes (e.g. a local theme file deleted) before Enter.
+    app.theme_picker.candidates = vec!["deleted-local-theme".to_string()];
+    app.theme_picker.select(0);
+    handle_theme_picker_action(&mut app, Action::SubmitInput);
+
+    assert_eq!(app.theme.panel_bg, original_panel_bg);
+    assert_eq!(app.theme.syntax_add_bg, original_add_bg);
+    for file in &app.diff_files {
+        assert_eq!(addition_bg(file), Some(original_add_bg));
+    }
+    assert!(matches!(
+        app.message.as_ref().map(|m| &m.message_type),
+        Some(MessageType::Error)
+    ));
 }
