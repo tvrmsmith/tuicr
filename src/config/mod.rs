@@ -150,7 +150,7 @@ pub struct GroupingConfig {
     /// money and reshuffled the sidebar mid-review is the surprise the grouping
     /// work exists to prevent, so this key never reaches the refine arm.
     pub regroup_threshold: usize,
-    /// The model `claude -p` is asked for. `None` ships `claude-opus-5`;
+    /// The model `claude -p` is asked for. `None` ships `claude-opus-5-5`;
     /// `TUICR_REFINE_MODEL` overrides both.
     pub refine_model: Option<String>,
     /// Grouping feedback (`gd-26r.42`): the verdict prompt on `:send`/`:w` and
