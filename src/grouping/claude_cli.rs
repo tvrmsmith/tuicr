@@ -22,9 +22,10 @@
 //! triple costs the slowest of three in wall clock. Determinism, the reason it
 //! was bought, is supplied instead by persisting the grouping.
 //!
-//! The shipped arm is `claude-opus-5-5` at **low** effort. Effort is pinned with
+//! The shipped arm is the `opus` alias at **low** effort, so it follows whatever
+//! Claude Code maps Opus to rather than a pinned version. Effort is pinned with
 //! no knob; the model is settable from `[grouping]` or the environment, because
-//! a model id can be withdrawn.
+//! one machine may want another model or a pinned id.
 
 use std::ffi::{OsStr, OsString};
 use std::io::{Read, Write};
@@ -35,7 +36,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 /// The default arm.
-pub const DEFAULT_MODEL: &str = "claude-opus-5-5";
+pub const DEFAULT_MODEL: &str = "opus";
 
 /// The reasoning effort the call is pinned to, read by [`print_args`] so the
 /// value sent can never drift from the value the feedback log (`gd-26r.43`)

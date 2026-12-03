@@ -79,7 +79,7 @@ custom = true                 # ignore whitespace in *.custom files
 [grouping]
 refine = false
 refine_timeout_ms = 180000
-refine_model = "claude-opus-5-5"
+refine_model = "opus"
 regroup_threshold = 75
 feedback = true
 
@@ -288,7 +288,7 @@ The sidebar groups a review's files by concern instead of by directory. The grou
 [grouping]
 refine = true
 refine_timeout_ms = 180000
-refine_model = "claude-opus-5-5"
+refine_model = "opus"
 regroup_threshold = 75
 feedback = true
 ```
@@ -297,7 +297,7 @@ feedback = true
 | ------------------- | ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `refine`            | `false`            | Revise the heuristic grouping with one model call at startup. Runs `claude -p`, so it needs Claude Code installed and signed in (see below). Off by default: it costs money and it blocks the review until the grouping is final. |
 | `refine_timeout_ms` | `180000`           | How long to wait for **one** attempt before giving up and opening with the heuristic grouping. A response tuicr cannot read is retried once with its own full budget, so the worst case is twice this. Must be greater than zero; values above `86400000` (one day) are clamped to it with a warning. |
-| `refine_model`      | `claude-opus-5-5`  | The model `claude -p` is asked for, passed as `--model`. Claude models only.                                                                                      |
+| `refine_model`      | `opus`             | The model `claude -p` is asked for, passed as `--model`: an alias such as `opus` or `sonnet`, which follows Claude Code's current mapping, or a full id such as `claude-opus-5-5` to pin one. Claude models only.                                                                              |
 | `feedback`          | `true`             | Ask what you made of the grouping, once per session, on the first `:w` or `:send`. `false` turns off the prompt and the `x` mark together: the whole mechanism, nothing half-on. |
 | `regroup_threshold` | `75`               | The drift percentage — the `n% new` the sidebar header counts — at which tuicr regroups on its own. Heuristics-only whatever `refine` says: the automatic regroup is instant, offline and free, and never costs a model call. `0` turns it off; values above `100` are refused with a warning. |
 
@@ -349,7 +349,7 @@ The call is kept as close to a bare model call as Claude Code allows: no tools, 
 `TUICR_REFINE_MODEL` overrides `refine_model`, **and the variable wins over the config file**. Use the file for what this machine normally does, and the variable for one run that tries another model without editing a file and remembering to edit it back:
 
 ```sh
-TUICR_REFINE_MODEL=claude-sonnet-4-5 tuicr
+TUICR_REFINE_MODEL=sonnet tuicr
 ```
 
 ## Forge
