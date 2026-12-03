@@ -46,7 +46,7 @@ fn refining_app(timeout: Duration) -> App {
     let mut app = app();
     app.refine_config = Some(RefineConfig {
         timeout,
-        settings: crate::grouping::vertex::Settings::default(),
+        settings: crate::grouping::claude_cli::Settings::default(),
     });
     app
 }

@@ -752,14 +752,48 @@ impl RunRecord {
         })
     }
 
-    /// The answer text of a recorded Vertex response, read by the shipped
-    /// transport's own unwrapping so the corpus is scored on exactly the body
-    /// a live refine call would have been handed — thinking blocks dropped,
-    /// an empty answer named as the call not finishing.
+    /// The answer text of a recorded Vertex response: thinking blocks dropped,
+    /// an empty answer named as the call not finishing. This was the shipped
+    /// transport's own unwrapping while refine called Vertex directly; it lives
+    /// here now so the recorded corpus keeps scoring the same bodies.
     fn answer(publisher: &str, response: &Value) -> Result<String, String> {
-        let publisher = tuicr::grouping::vertex::Publisher::from_slug(publisher)
-            .ok_or_else(|| format!("unknown vertex publisher `{publisher}`"))?;
-        tuicr::grouping::vertex::answer_text(publisher, response)
+        let text: String = match publisher {
+            "anthropic" => response
+                .get("content")
+                .and_then(Value::as_array)
+                .ok_or_else(|| Self::unfinished(response))?
+                .iter()
+                .filter(|block| block.get("type").and_then(Value::as_str) == Some("text"))
+                .filter_map(|block| block.get("text").and_then(Value::as_str))
+                .collect(),
+            "google" => response
+                .pointer("/candidates/0/content/parts")
+                .and_then(Value::as_array)
+                .ok_or_else(|| Self::unfinished(response))?
+                .iter()
+                .filter(|part| part.get("thought").and_then(Value::as_bool) != Some(true))
+                .filter_map(|part| part.get("text").and_then(Value::as_str))
+                .collect(),
+            other => return Err(format!("unknown vertex publisher `{other}`")),
+        };
+        if text.trim().is_empty() {
+            return Err(Self::unfinished(response));
+        }
+        Ok(text)
+    }
+
+    fn unfinished(response: &Value) -> String {
+        let reason = response
+            .get("stop_reason")
+            .and_then(Value::as_str)
+            .or_else(|| {
+                response
+                    .pointer("/candidates/0/finishReason")
+                    .and_then(Value::as_str)
+            })
+            .or_else(|| response.pointer("/error/message").and_then(Value::as_str))
+            .unwrap_or("unknown");
+        format!("the refine call returned no answer text (`{reason}`)")
     }
 
     /// A run recorded straight against Vertex by `grouping-refine-runs-vertex.sh`.

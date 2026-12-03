@@ -49,7 +49,7 @@ fn configured_app() -> App {
     let mut app = app();
     app.refine_config = Some(RefineConfig {
         timeout: PATIENT,
-        settings: crate::grouping::vertex::Settings::default(),
+        settings: crate::grouping::claude_cli::Settings::default(),
     });
     app
 }
@@ -66,7 +66,7 @@ fn app_serving(working_tree: &[&str]) -> App {
     );
     app.refine_config = Some(RefineConfig {
         timeout: PATIENT,
-        settings: crate::grouping::vertex::Settings::default(),
+        settings: crate::grouping::claude_cli::Settings::default(),
     });
     app.enable_grouping();
     assert!(!app.refine_wanted, "the app under test starts unarmed");
@@ -308,11 +308,11 @@ fn a_clean_answer_records_its_arm_as_landed() {
     );
     assert_eq!(
         arm.model,
-        crate::grouping::vertex::Endpoint::resolved_model(
-            &crate::grouping::vertex::Settings::default()
+        crate::grouping::claude_cli::resolved_model(
+            &crate::grouping::claude_cli::Settings::default()
         )
     );
-    assert_eq!(arm.effort, crate::grouping::vertex::REFINE_EFFORT);
+    assert_eq!(arm.effort, crate::grouping::claude_cli::REFINE_EFFORT);
     assert_eq!(arm.attempts, 1);
     assert_eq!(arm.prompt_fingerprint, expected_fingerprint);
 }
@@ -718,7 +718,7 @@ fn an_empty_changeset_clears_the_arm_with_the_grouping() {
 /// arm is present rather than what it says.
 fn cancelled_arm() -> crate::persistence::feedback_log::RefineAttempt {
     crate::app::refine::refine_attempt(
-        &crate::grouping::vertex::Settings::default(),
+        &crate::grouping::claude_cli::Settings::default(),
         "prompt",
         1,
         crate::persistence::feedback_log::RefineAttemptOutcome::Cancelled,
@@ -895,7 +895,7 @@ impl LoginPrompt for Overlay {
     }
 
     fn log_in(&mut self) -> Result<(), String> {
-        panic!("a passing login check ran gcloud")
+        panic!("a passing login check ran the login")
     }
 }
 
@@ -1217,7 +1217,7 @@ fn confirming_a_commit_selection_that_opens_scoped_arms_the_refine() {
     );
     app.refine_config = Some(RefineConfig {
         timeout: PATIENT,
-        settings: crate::grouping::vertex::Settings::default(),
+        settings: crate::grouping::claude_cli::Settings::default(),
     });
     app.commit_selection_start = crate::app::CommitSelectionStart::Oldest;
     app.commit_list = vec![commit("newer"), commit("older")];
@@ -1363,7 +1363,7 @@ fn a_transport_that_dies_falls_back_to_the_heuristics() {
 }
 
 /// An in-TUI surface whose login prompt answers from a script, recording what
-/// it was shown and how often gcloud ran.
+/// it was shown and how often the login ran.
 #[derive(Default)]
 struct Asking {
     answers: Vec<LoginAnswer>,
@@ -1492,7 +1492,7 @@ fn retrying_asks_again_until_the_login_passes() {
         "{outcome:?}"
     );
     assert_eq!(tui.asked.len(), 2);
-    assert_eq!(tui.logins, 0, "retry never runs gcloud itself");
+    assert_eq!(tui.logins, 0, "retry never runs the login itself");
 }
 
 #[test]

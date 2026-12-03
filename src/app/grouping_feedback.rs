@@ -279,7 +279,7 @@ impl App {
         match self.refine_config.as_ref() {
             Some(config) => feedback_log::ArmConfig {
                 refine_enabled: true,
-                model: Some(crate::grouping::vertex::Endpoint::resolved_model(
+                model: Some(crate::grouping::claude_cli::resolved_model(
                     &config.settings,
                 )),
                 timeout_ms: Some(config.timeout.as_millis() as u64),
