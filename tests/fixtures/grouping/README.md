@@ -34,6 +34,8 @@ makes during actual reviews of repos they know. See the follow-up ticket.
 | `orca-971b16754.groups` | expected grouping: `[group]` headers, indented paths |
 | `orca-971b16754.v1.groups` | the first, filename-derived key; the sidebar row-cost tests still use it |
 | `refine/orca-971b16754/` | recorded agent-CLI runs of the model refine pass |
+| `orca-f1d85450.files`, `.groups` | the second public fixture: a feature split by concern |
+| `refine/orca-f1d85450/` | recorded refine runs on it |
 | `fire-check-synthetic.files` | invented changeset, unscored: makes the rarely-firing passes fire |
 
 ### The recorded refine runs
@@ -89,6 +91,22 @@ Findings from both fixtures: `docs/GROUPING_PASSES.md`.
   ```
   git show --name-status --format= 971b16754 | sort -k2 | awk '{printf "%s\t%s\n",$1,$2}'
   ```
+
+### The second public fixture
+
+`orca-f1d85450` is a feature rather than a mechanical sweep, so its concerns do
+not show in file names: most of its 74 files share the `agent-session` and
+`structured` vocabulary.
+
+- Source: `stablyai/orca`, commit `f1d8545024b92175c76dbcfbe7c25ce373b18a87`
+- Title: `feat(chat): support structured /clear and /compact commands (#19164)`
+- Key (Dec 2026): 9 groups in reading order, drafted by a Claude model from
+  the commit message, test names and hunks, the same way as the reworked first
+  key. Unrelated test cleanups (a dropped `lastActivityAt`, a reformatted e2e
+  spec) are a group of their own, last.
+- The heuristics score 0.253 against it and lose to the parent-directory
+  baseline (0.573), which is why it is here. Orca lays a feature out by layer,
+  so on this commit directories carry much of the concern structure.
 
 ### Paths only, no content
 
@@ -162,5 +180,5 @@ the partition scoring this fixture exists for.
 Alongside the score, report group count and largest-group share. They catch the
 failure a single number hides: a partition can score respectably while putting
 most of the changeset in one bucket, which is the problem grouping exists to
-solve. On this fixture the expected grouping is 13 groups with a largest share
-of 24%.
+solve. On the first fixture the expected grouping is 15 groups with a largest
+share of 21%; on the second, 9 groups and 18%.
