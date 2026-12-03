@@ -97,9 +97,10 @@ impl TreeTestHarness {
 }
 
 /// The hand grouping the row costs in `docs/SIDEBAR_MODEL.md` were drawn
-/// against: 13 groups in intent-centrality order.
+/// against: 13 groups in intent-centrality order. It is the first answer key,
+/// kept for these mockups after the scored key was reworked from the diff.
 const ROW_COST_GROUPS: &str =
-    include_str!("../../../tests/fixtures/grouping/orca-971b16754.groups");
+    include_str!("../../../tests/fixtures/grouping/orca-971b16754.v1.groups");
 
 fn row_cost_files() -> Vec<DiffFile> {
     let files: Vec<DiffFile> = ROW_COST_FIXTURE

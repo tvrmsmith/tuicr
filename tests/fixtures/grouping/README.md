@@ -7,14 +7,21 @@ Guidelines the expected groupings follow: `docs/GROUPING.md`.
 
 ## Status: calibration-grade, not a gold standard
 
-This fixture is **provisional**. The expected grouping was derived from
-filename tokens and then reviewed by a human who does not know the source
-codebase well. It is not authored ground truth.
+This fixture is **provisional**. Its first expected grouping (kept as
+`orca-971b16754.v1.groups`) was derived from filename tokens and reviewed by a
+human who does not know the source codebase well, so it rewarded groupings
+that matched filename tokens: the heuristics scored 0.394 against it, and its
+largest group was a 38-file residual.
 
-That matters for how scores are read. A grouping engine tuned against this
-fixture is partly being graded against the same kind of reasoning that produced
-it, so a high score is weak evidence. Use it to catch gross regressions and to
-compare passes against each other — not to declare a pass good.
+The current key (Dec 2026) was reworked from the commit itself: its message,
+the names of the tests it adds and its changed hunks. It has 15 groups and
+shares about half its pairs with the first key (F1 0.497). It was drafted by a
+Claude model and approved by the fork's owner, so it may still lean toward how
+Claude groups files. It is not authored ground truth by someone who knows orca.
+
+That matters for how scores are read. Use it to catch gross regressions and to
+compare passes against each other, not to declare a pass good. Scores in
+`docs/GROUPING_PASSES.md` from before the rework are against the first key.
 
 Real ground truth is meant to arrive later, harvested from corrections a human
 makes during actual reviews of repos they know. See the follow-up ticket.
@@ -25,6 +32,7 @@ makes during actual reviews of repos they know. See the follow-up ticket.
 | --- | --- |
 | `orca-971b16754.files` | the changeset: `<status>\t<path>`, one line per file |
 | `orca-971b16754.groups` | expected grouping: `[group]` headers, indented paths |
+| `orca-971b16754.v1.groups` | the first, filename-derived key; the sidebar row-cost tests still use it |
 | `refine/orca-971b16754/` | recorded agent-CLI runs of the model refine pass |
 | `fire-check-synthetic.files` | invented changeset, unscored: makes the rarely-firing passes fire |
 
