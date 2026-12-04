@@ -117,7 +117,7 @@ fn summary_dd_refreshes_selection_between_queued_inputs_and_persists_deletion() 
     .unwrap();
     git(&["add", "main.rs"]);
     let command = format!(
-        "env HOME={home} XDG_CONFIG_HOME={home}/.config XDG_DATA_HOME={home}/.local/share {bin} --no-update-check -w",
+        "env HOME={home} XDG_CONFIG_HOME={home}/.config XDG_DATA_HOME={home}/.local/share {bin} --no-update-check --no-grouping -w",
         home = home.display(),
         bin = env!("CARGO_BIN_EXE_tuicr"),
     );

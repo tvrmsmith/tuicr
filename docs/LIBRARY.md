@@ -29,6 +29,7 @@ fn main() -> tuicr::Result<()> {
             comment_type: CommentType::from_id("issue"),
             author: "my-tool".into(),
             commit_id: None,
+            in_reply_to: None,
         },
     )?;
     Ok(())
