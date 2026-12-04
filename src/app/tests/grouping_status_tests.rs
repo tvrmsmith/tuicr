@@ -46,7 +46,7 @@ fn configured_app() -> App {
     let mut app = app();
     app.refine_config = Some(RefineConfig {
         timeout: PATIENT,
-        settings: crate::grouping::vertex::Settings::default(),
+        settings: crate::grouping::claude_cli::Settings::default(),
     });
     app
 }
@@ -101,7 +101,7 @@ fn cancelled_app() -> App {
     );
     app.refine_config = Some(RefineConfig {
         timeout: PATIENT,
-        settings: crate::grouping::vertex::Settings::default(),
+        settings: crate::grouping::claude_cli::Settings::default(),
     });
     app.refine_grouping_with(PATIENT, never(), &mut Blind, &mut Cancelling);
     app.enable_grouping();
@@ -236,7 +236,7 @@ fn heuristics_only_outranks_drift() {
     let mut app = drifted_app();
     app.refine_config = Some(RefineConfig {
         timeout: PATIENT,
-        settings: crate::grouping::vertex::Settings::default(),
+        settings: crate::grouping::claude_cli::Settings::default(),
     });
 
     assert_eq!(app.grouping_status(), Some(GroupingStatus::HeuristicsOnly));

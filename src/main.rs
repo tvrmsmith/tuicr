@@ -452,10 +452,8 @@ fn main() -> anyhow::Result<()> {
         {
             app.refine_config = Some(tuicr::app::refine::RefineConfig {
                 timeout: Duration::from_millis(grouping.refine_timeout_ms as u64),
-                settings: tuicr::grouping::vertex::Settings {
+                settings: tuicr::grouping::claude_cli::Settings {
                     model: grouping.refine_model.clone(),
-                    project: grouping.vertex_project.clone(),
-                    location: grouping.vertex_location.clone(),
                 },
             });
             let outcome = app.refine_grouping_at_startup();
@@ -857,11 +855,11 @@ impl<W: Write> LoginPrompt for RefineOverlay<'_, W> {
         let suspension = self
             .terminal
             .suspend()
-            .map_err(|error| format!("could not leave the TUI for gcloud: {error}"))?;
-        let result = tuicr::grouping::vertex::log_in();
+            .map_err(|error| format!("could not leave the TUI to log in: {error}"))?;
+        let result = tuicr::grouping::claude_cli::log_in();
         suspension
             .resume()
-            .map_err(|error| format!("could not return to the TUI after gcloud: {error}"))?;
+            .map_err(|error| format!("could not return to the TUI after logging in: {error}"))?;
         result
     }
 }

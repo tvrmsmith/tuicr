@@ -97,9 +97,7 @@ custom = true                 # ignore whitespace in *.custom files
 [grouping]
 refine = false
 refine_timeout_ms = 180000
-refine_model = "claude-opus-5"
-# vertex_project = "my-project"   # defaults to your credentials' project
-vertex_location = "global"
+refine_model = "sonnet"
 regroup_threshold = 75
 feedback = true
 
@@ -370,20 +368,16 @@ The sidebar groups a review's files by concern instead of by directory. The grou
 [grouping]
 refine = true
 refine_timeout_ms = 180000
-refine_model = "claude-opus-5"
-vertex_project = "my-project"
-vertex_location = "global"
+refine_model = "sonnet"
 regroup_threshold = 75
 feedback = true
 ```
 
 | Key                 | Default            | Description                                                                                                                                                        |
 | ------------------- | ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `refine`            | `false`            | Revise the heuristic grouping with one model call at startup. Requires Google Cloud credentials (see below). Off by default: it costs money and it blocks the review until the grouping is final. |
+| `refine`            | `false`            | Revise the heuristic grouping with one model call at startup. Runs `claude -p`, so it needs Claude Code installed and signed in (see below). Off by default: it costs money and it blocks the review until the grouping is final. |
 | `refine_timeout_ms` | `180000`           | How long to wait for **one** attempt before giving up and opening with the heuristic grouping. A response tuicr cannot read is retried once with its own full budget, so the worst case is twice this. Must be greater than zero; values above `86400000` (one day) are clamped to it with a warning. |
-| `refine_model`      | `claude-opus-5`    | Publisher model id. Anthropic (`claude-*`) and Google (`gemini-*`) models are both understood.                                                                     |
-| `vertex_project`    | (from credentials) | Google Cloud project billed for the call. Falls back to `GOOGLE_CLOUD_PROJECT`, then to the `quota_project_id` in your credentials file.                           |
-| `vertex_location`   | `global`           | Vertex region.                                                                                                                                                     |
+| `refine_model`      | `sonnet`           | The model `claude -p` is asked for, passed as `--model`: an alias such as `opus` or `sonnet`, which follows Claude Code's current mapping, or a full id such as `claude-opus-5-5` to pin one. Claude models only.                                                                              |
 | `feedback`          | `true`             | Ask what you made of the grouping, once per session, on the first `:w` or `:send`. `false` turns off the prompt and the `x` mark together: the whole mechanism, nothing half-on. |
 | `regroup_threshold` | `75`               | The drift percentage — the `n% new` the sidebar header counts — at which tuicr regroups on its own. Heuristics-only whatever `refine` says: the automatic regroup is instant, offline and free, and never costs a model call. `0` turns it off; values above `100` are refused with a warning. |
 
@@ -402,7 +396,7 @@ The cancel keys need a terminal on stdin. When there is not one — a run with n
 
 Cancelling, timing out, a network failure, a response tuicr cannot read — all land in the same place: the review opens with the heuristic grouping, which never fails and always covers every file. Refine can only improve the grouping or leave it alone; it can never leave you without one.
 
-**A lapsed login asks first.** Before sending anything, tuicr checks that your credentials still refresh. When they do not, it stops and asks: `l` runs `gcloud auth application-default login` and checks again, `r` checks again after you log in somewhere else, `Enter` or `Esc` opens the review on the heuristic grouping, and `q` quits tuicr. With no terminal on stdin nobody can answer, so tuicr falls back to the heuristics without asking.
+**A lapsed login asks first.** Before sending anything, tuicr checks that Claude Code is signed in (`claude auth status`). When it is not, it stops and asks: `l` runs `claude auth login` and checks again, `r` checks again after you log in somewhere else, `Enter` or `Esc` opens the review on the heuristic grouping, and `q` quits tuicr. With no terminal on stdin nobody can answer, so tuicr falls back to the heuristics without asking.
 
 **A repaired answer says so.** An answer that invents a path, places one twice, or omits one is not rejected: the offending placement is repaired against the heuristic grouping and counted, and the count is shown as a startup warning (`docs/GROUPS_CONTRACT.md`). A warning there means the grouping you are reading is partly tuicr's, not the model's.
 
@@ -422,31 +416,21 @@ Enter submits and `Esc` skips, and either answer settles the session: you are no
 
 `feedback = false` turns all of it off, the prompt and the marks together. A prompt that fires on `:w` with no way to silence it is how you teach someone to stop hitting `:w`.
 
-### Credentials for refine
+### Signing in for refine
 
-Refine calls Vertex AI directly over HTTPS with your existing application default credentials. Run `gcloud auth application-default login` once, and set a project if `gcloud` has not:
+Refine hands the prompt to `claude -p` and reads its JSON answer, so the call goes wherever Claude Code is signed in to: your Claude account, or an organization's Claude apps gateway on a machine that routes model traffic through one. Sign in once with `claude auth login` (or `/login` inside Claude Code). Set `TUICR_CLAUDE_BIN` if `claude` is not on `PATH`.
 
-```sh
-export GOOGLE_CLOUD_PROJECT=my-project
-```
+The call is kept as close to a bare model call as Claude Code allows: no tools, an empty system prompt, no MCP servers, no slash commands, no `CLAUDE.md` or auto memory, only user settings, no saved session, and it runs from the temp directory so nothing in the reviewed repository is picked up. The effort is pinned to `low`. Claude Code still adds context of its own to every request (about 13K tokens, mostly cached, in one measurement with all of the above off), so a call costs more than the same prompt sent to a model API directly.
 
-Only user credentials are supported. tuicr treats a service account key as a failed login and asks what to do, as above.
+`vertex_project` and `vertex_location` are no longer read. A config that still sets them gets a warning saying so, and nothing else changes.
 
-### Overriding the arm for one run
+### Overriding the model for one run
 
-Each of the three Vertex settings also reads an environment variable, **and the variable wins over the config file**. Use the file for what this machine normally does, and a variable for one run that does something else — trying another model, or billing a different project — without editing a file and remembering to edit it back:
+`TUICR_REFINE_MODEL` overrides `refine_model`, **and the variable wins over the config file**. Use the file for what this machine normally does, and the variable for one run that tries another model without editing a file and remembering to edit it back:
 
 ```sh
-TUICR_REFINE_MODEL=gemini-3-flash-preview tuicr
+TUICR_REFINE_MODEL=sonnet tuicr
 ```
-
-| Variable                | Overrides         |
-| ----------------------- | ----------------- |
-| `TUICR_REFINE_MODEL`    | `refine_model`    |
-| `TUICR_VERTEX_PROJECT`  | `vertex_project`  |
-| `TUICR_VERTEX_LOCATION` | `vertex_location` |
-
-In full, the project resolves as `TUICR_VERTEX_PROJECT`, then `vertex_project`, then `GOOGLE_CLOUD_PROJECT`, then the `quota_project_id` in the credentials file.
 
 ## Forge
 

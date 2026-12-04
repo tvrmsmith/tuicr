@@ -4266,7 +4266,7 @@ fn should_discard_stale_remote_threads_event_after_switching_pr() {
 fn refine_configured(app: &mut App) {
     app.refine_config = Some(crate::app::refine::RefineConfig {
         timeout: std::time::Duration::from_secs(30),
-        settings: crate::grouping::vertex::Settings::default(),
+        settings: crate::grouping::claude_cli::Settings::default(),
     });
     app.enable_grouping();
 }

@@ -31,7 +31,7 @@
 //! A failed login is the one failure that asks first (`gd-k95`). It is the only
 //! one the human can fix on the spot, and the only one that is found before
 //! anything is sent, so the wait checks it up front and offers to run
-//! `gcloud`, retry, continue on heuristics, or quit. A surface that cannot read
+//! `claude auth login`, retry, continue on heuristics, or quit. A surface that cannot read
 //! a key continues, which is the fallback it always got.
 //!
 //! There is deliberately **no async startup path** here. `gd-26r.27` looked at
@@ -49,7 +49,7 @@ use super::App;
 use crate::grouping::changeset::Changeset;
 use crate::grouping::passes::GroupingConfig;
 use crate::grouping::refine::{self, Refined};
-use crate::grouping::{Grouping, vertex};
+use crate::grouping::{Grouping, claude_cli};
 use crate::persistence::feedback_log::{RefineAttempt, RefineAttemptOutcome};
 
 /// Redraw cadence for the elapsed clock, and the longest the wait can go
@@ -162,7 +162,7 @@ pub trait Screen {
 /// What the human chose when the login check failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LoginAnswer {
-    /// Run `gcloud auth application-default login`, then check again.
+    /// Run `claude auth login`, then check again.
     LogIn,
     /// Check again, after a login done somewhere else.
     Retry,
@@ -176,7 +176,7 @@ pub trait LoginPrompt {
     /// Show why the check failed and wait for an answer. A surface that cannot
     /// read a key answers [`LoginAnswer::Continue`].
     fn ask(&mut self, reason: &str) -> LoginAnswer;
-    /// Run [`vertex::log_in`] in the foreground and hand the terminal back.
+    /// Run [`claude_cli::log_in`] in the foreground and hand the terminal back.
     fn log_in(&mut self) -> Result<(), String>;
 }
 
@@ -198,7 +198,7 @@ enum Login {
 /// Checks the login, asking the human what to do each time it fails, until
 /// it passes or the human stops asking.
 fn settle_login(check: &dyn Fn() -> Result<(), String>, prompt: &mut dyn LoginPrompt) -> Login {
-    // A gcloud that failed to run explains the next failed check better than
+    // A login that failed to run explains the next failed check better than
     // the check does, so it is shown alongside it once.
     let mut login_error: Option<String> = None;
     loop {
@@ -222,8 +222,8 @@ fn settle_login(check: &dyn Fn() -> Result<(), String>, prompt: &mut dyn LoginPr
 /// The prompt's words, shared by both surfaces like [`status_text`].
 pub fn login_text(reason: &str) -> String {
     format!(
-        "Vertex AI login failed: {reason}\n\
-         l log in with gcloud · r retry · enter continue without refine · q quit"
+        "Claude Code login failed: {reason}\n\
+         l log in · r retry · enter continue without refine · q quit"
     )
 }
 
@@ -266,7 +266,7 @@ pub trait CancelKeys {
 #[derive(Debug, Clone)]
 pub struct RefineConfig {
     pub timeout: Duration,
-    pub settings: vertex::Settings,
+    pub settings: claude_cli::Settings,
 }
 
 impl App {
@@ -295,7 +295,7 @@ impl App {
         // than one that admits it cannot be interrupted.
         let mut keys = TerminalKeys::enter();
         let login = settle_login(
-            &vertex::check_login,
+            &claude_cli::check_login,
             &mut StderrLogin {
                 reads: keys.cancellable(),
             },
@@ -334,7 +334,7 @@ impl App {
         self.refine_loaded_with(
             config.timeout,
             live_call(config.settings),
-            &vertex::check_login,
+            &claude_cli::check_login,
             tui,
             &mut TerminalKeys::borrowed(),
         )
@@ -539,22 +539,22 @@ impl App {
 }
 
 /// The shipped call, bound to the arm `[grouping]` resolved.
-pub(crate) fn live_call(settings: vertex::Settings) -> RefineCall {
-    Arc::new(move |prompt: &str, timeout| vertex::call(prompt, timeout, &settings))
+pub(crate) fn live_call(settings: claude_cli::Settings) -> RefineCall {
+    Arc::new(move |prompt: &str, timeout| claude_cli::call(prompt, timeout, &settings))
 }
 
 /// The feedback-log entry (`gd-26r.43`) for one terminal refine call, shared by
 /// the blocking wait here and `:regroup`'s in `regroup.rs` so the two arms
 /// cannot drift into naming their fields differently.
 pub(crate) fn refine_attempt(
-    settings: &vertex::Settings,
+    settings: &claude_cli::Settings,
     prompt: &str,
     attempts: u32,
     outcome: RefineAttemptOutcome,
 ) -> RefineAttempt {
     RefineAttempt {
-        model: vertex::Endpoint::resolved_model(settings),
-        effort: vertex::REFINE_EFFORT.to_string(),
+        model: claude_cli::resolved_model(settings),
+        effort: claude_cli::REFINE_EFFORT.to_string(),
         prompt_template_fingerprint: format!(
             "fnv1a64:{:016x}",
             refine::prompt_template_fingerprint()
@@ -799,10 +799,10 @@ impl LoginPrompt for StderrLogin {
     }
 
     fn log_in(&mut self) -> Result<(), String> {
-        // gcloud reads a line-buffered terminal, and raw mode is back on
+        // claude reads a line-buffered terminal, and raw mode is back on
         // before the check runs again.
         let _ = crossterm::terminal::disable_raw_mode();
-        let result = vertex::log_in();
+        let result = claude_cli::log_in();
         let _ = crossterm::terminal::enable_raw_mode();
         result
     }
@@ -964,28 +964,28 @@ mod tests {
         }))
     }
 
-    /// A prompt whose gcloud cannot be found, recording what it was shown.
-    struct NoGcloud {
+    /// A prompt whose login command cannot be found, recording what it was shown.
+    struct NoLogin {
         answers: Vec<LoginAnswer>,
         asked: Vec<String>,
     }
 
-    impl LoginPrompt for NoGcloud {
+    impl LoginPrompt for NoLogin {
         fn ask(&mut self, reason: &str) -> LoginAnswer {
             self.asked.push(reason.to_string());
             self.answers.remove(0)
         }
 
         fn log_in(&mut self) -> Result<(), String> {
-            Err("could not run gcloud: No such file or directory".to_string())
+            Err("could not run claude: No such file or directory".to_string())
         }
     }
 
-    /// A gcloud that failed to run is the reason the next check fails, so the
+    /// A login that failed to run is the reason the next check fails, so the
     /// next ask says so, once.
     #[test]
     fn a_login_that_could_not_run_is_shown_with_the_next_failure() {
-        let mut prompt = NoGcloud {
+        let mut prompt = NoLogin {
             answers: vec![
                 LoginAnswer::LogIn,
                 LoginAnswer::Retry,
@@ -993,22 +993,22 @@ mod tests {
             ],
             asked: Vec::new(),
         };
-        let login = settle_login(&|| Err("no Google credentials".to_string()), &mut prompt);
+        let login = settle_login(&|| Err("not signed in".to_string()), &mut prompt);
 
-        assert!(matches!(login, Login::Declined(reason) if reason == "no Google credentials"));
+        assert!(matches!(login, Login::Declined(reason) if reason == "not signed in"));
         assert_eq!(
             prompt.asked,
             [
-                "no Google credentials",
-                "could not run gcloud: No such file or directory; no Google credentials",
-                "no Google credentials",
+                "not signed in",
+                "could not run claude: No such file or directory; not signed in",
+                "not signed in",
             ]
         );
     }
 
     #[test]
     fn a_passing_login_is_never_asked_about() {
-        let mut prompt = NoGcloud {
+        let mut prompt = NoLogin {
             answers: Vec::new(),
             asked: Vec::new(),
         };

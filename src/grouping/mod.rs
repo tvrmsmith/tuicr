@@ -20,11 +20,11 @@
 
 pub mod caps;
 pub mod changeset;
+pub mod claude_cli;
 mod incremental;
 pub mod order;
 pub mod passes;
 pub mod refine;
-pub mod vertex;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};

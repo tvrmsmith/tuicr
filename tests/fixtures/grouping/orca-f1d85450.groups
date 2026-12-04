@@ -1,0 +1,95 @@
+# Answer key for orca f1d85450, "feat(chat): support structured /clear and
+# /compact commands", drafted from the diff (commit message, test names,
+# changed hunks). Groups in intent-centrality order, unrelated cleanups last.
+
+[conversation-command-contract]
+  src/shared/agent-session-conversation-command.ts
+  src/shared/agent-session-wire.ts
+  src/shared/agent-session-operation-ledger.ts
+  src/shared/agent-session-record.ts
+  tests/e2e/cross-version-wire/cross-version-agent-session-wire.unit.test.ts
+
+[host-command-engine]
+  src/main/native-chat/agent-session-wire/structured-conversation-command.ts
+  src/main/native-chat/agent-session-wire/structured-conversation-command.test.ts
+  src/main/native-chat/agent-session-wire/structured-conversation-command-controller.ts
+  src/main/native-chat/agent-session-wire/structured-conversation-command-admission.ts
+  src/main/native-chat/agent-session-wire/structured-conversation-replacements.test.ts
+  src/main/native-chat/agent-session-wire/structured-agent-session-host.ts
+  src/main/native-chat/agent-session-wire/structured-agent-session-host-mutations.ts
+  src/main/native-chat/agent-session-wire/structured-agent-session-mutation-admission.ts
+  src/main/native-chat/agent-session-wire/structured-agent-session-mutation-plans.ts
+  src/main/native-chat/agent-session-wire/structured-agent-session-operation-settlement.ts
+  src/main/native-chat/agent-session-wire/structured-agent-session-replay-outcome.ts
+
+[compaction]
+  src/main/native-chat/agent-session-wire/structured-session-compaction.ts
+  src/main/native-chat/agent-session-wire/structured-session-compaction.test.ts
+  src/main/native-chat/agent-session-wire/structured-compaction-recovery.ts
+  src/main/native-chat/agent-session-wire/structured-agent-session-attach-orchestration.ts
+  src/main/claude/claude-structured-compaction.ts
+  src/main/claude/claude-structured-compaction.test.ts
+  src/main/claude/claude-structured-session-adapter.ts
+  src/main/codex/codex-structured-session-adapter.ts
+  src/main/native-chat/agent-session-wire/structured-agent-session-adapter-router.ts
+  src/main/native-chat/agent-session-wire/structured-agent-session-adapter.ts
+
+[clear-replaces-the-tab]
+  src/main/runtime/structured-conversation-tab-replacement.ts
+  src/main/runtime/structured-conversation-tab-replacement.test.ts
+  src/main/runtime/orca-runtime-runtime-id.ts
+  src/main/runtime/orca-runtime-prune-mobile-session-tab-group-layout.ts
+  src/main/runtime/orca-runtime-restore-structured-agent-session-tabs-once.ts
+  src/renderer/src/runtime/structured-conversation-tab-replacement.test.ts
+  src/renderer/src/runtime/web-session-tabs-sync/apply-preparation-base.ts
+  src/renderer/src/runtime/web-session-tabs-sync/terminal-surfaces.ts
+  src/shared/runtime-mobile-session-tab-contracts.ts
+  src/renderer/src/components/native-chat/NativeChatView.tsx
+  src/main/native-chat/agent-session-wire/structured-agent-session-attach.ts
+  src/main/native-chat/agent-session-wire/structured-agent-session-launch-env.ts
+
+[command-record-store]
+  src/main/runtime/agent-session-conversation-command-record.ts
+  src/main/runtime/agent-session-record-store.ts
+  src/main/runtime/agent-session-visible-tab-index.ts
+
+[conversation-command-rpc]
+  src/main/runtime/rpc/methods/structured-agent-session-schemas.ts
+  src/main/runtime/rpc/methods/structured-agent-session.ts
+  src/main/runtime/rpc/methods/structured-agent-session.test.ts
+  src/main/runtime/runtime-rpc/runtime-rpc-mobile-method-allowlist.ts
+  src/main/runtime/mobile-rpc-allowlist.test.ts
+  src/renderer/src/runtime/structured-agent-session-client.ts
+  mobile/src/session/mobile-structured-agent-session-rpc.ts
+
+[desktop-slash-commands]
+  src/shared/structured-agent-session-composer.ts
+  src/shared/structured-agent-session-composer.test.ts
+  src/renderer/src/components/native-chat/NativeChatComposer.tsx
+  src/renderer/src/components/native-chat/NativeChatComposer.test.tsx
+  src/renderer/src/components/native-chat/native-chat-composer-types.ts
+  src/renderer/src/components/native-chat/use-native-chat-composer-catalog.ts
+  src/renderer/src/components/native-chat/use-native-chat-composer-catalog.test.tsx
+  src/renderer/src/components/native-chat/structured-conversation-command-send.ts
+  src/renderer/src/components/native-chat/use-native-chat-structured-composer-send.ts
+  src/renderer/src/components/native-chat/use-structured-agent-session.ts
+  src/renderer/src/components/native-chat/NativeChatStructuredSession.tsx
+  src/renderer/src/components/native-chat/structured-agent-session-message-projection.ts
+  src/renderer/src/i18n/locales/en.json
+
+[mobile-slash-commands]
+  mobile/src/session/mobile-structured-composer-command.ts
+  mobile/src/session/mobile-structured-composer-command.test.ts
+  mobile/src/session/MobileNativeChatComposer.tsx
+  mobile/src/session/MobileNativeChatSessionOptionPickers.tsx
+  mobile/src/session/MobileNativeChatView.tsx
+  mobile/src/session/use-mobile-native-chat-controller.ts
+  mobile/src/session/use-mobile-native-chat-session-option-controller.ts
+  mobile/src/session/use-mobile-native-chat-session-options.ts
+  mobile/src/session/use-mobile-structured-agent-options.ts
+  mobile/src/session/use-mobile-structured-agent-session.ts
+  mobile/src/session/use-mobile-structured-native-chat-send-bridge.ts
+
+[unrelated-test-cleanup]
+  src/main/agent-hooks/first-work-branch-rename.test.ts
+  tests/e2e/terminal-tab-switch-visual-restore.spec.ts
