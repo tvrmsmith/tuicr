@@ -3,7 +3,7 @@
 //!
 //! Two halves that never meet in this file. [`prompt`] renders what is sent and
 //! [`apply`] reads what comes back; the call between them is
-//! [`super::vertex`], and the blocking startup screen that drives it is
+//! [`super::claude_cli`], and the blocking startup screen that drives it is
 //! `crate::app::refine`. Splitting it here is what lets every repair branch be
 //! tested against a hand-written body with no network and no key.
 //!

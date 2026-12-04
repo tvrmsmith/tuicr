@@ -28,7 +28,8 @@ shopt -s nullglob
 # ten-run corpus, so the documented re-record path has to reproduce one.
 runs="${1:-10}"
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-prompts="$repo/target/grouping-refine/prompts"
+# TUICR_REFINE_PROMPTS points at another prompts directory, e.g. one fixture only.
+prompts="${TUICR_REFINE_PROMPTS:-$repo/target/grouping-refine/prompts}"
 fixture_dir="${TUICR_GROUPING_FIXTURES:-$HOME/.local/share/tuicr-fixtures}"
 # Pinned to the exact model id, not the floating `opus` alias: the harness
 # filters the published arm on the model name the envelope records, so a

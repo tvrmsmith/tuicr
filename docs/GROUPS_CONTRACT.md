@@ -225,8 +225,8 @@ own versioning story via `#[serde(default)]` (`REGROUPING_STATE.md`).
 
 The contract must define this rather than assume a well-behaved model:
 `gd-26r.24` measured **gemini-3-flash inventing 0.2 to 0.5 paths per call**
-against **zero for every Claude arm**. The shipped default is `claude-opus-5`
-at low effort, but the model is a config knob, so the badly-behaved case is one
+against **zero for every Claude arm**. The shipped default is the `sonnet`
+alias at low effort, but the model is a config knob, so the badly-behaved case is one
 config edit away at all times.
 
 ### Repair — the prototype's behaviour, shipped as-is

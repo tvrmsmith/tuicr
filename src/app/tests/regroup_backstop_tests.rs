@@ -142,7 +142,7 @@ fn refining_app() -> App {
     let mut app = drifted_app();
     app.refine_config = Some(RefineConfig {
         timeout: Duration::from_secs(30),
-        settings: crate::grouping::vertex::Settings::default(),
+        settings: crate::grouping::claude_cli::Settings::default(),
     });
     app
 }

@@ -150,16 +150,9 @@ pub struct GroupingConfig {
     /// money and reshuffled the sidebar mid-review is the surprise the grouping
     /// work exists to prevent, so this key never reaches the refine arm.
     pub regroup_threshold: usize,
-    /// Publisher model id. `None` ships `claude-opus-5`; `TUICR_REFINE_MODEL`
-    /// overrides both.
+    /// The model `claude -p` is asked for. `None` ships the `sonnet` alias;
+    /// `TUICR_REFINE_MODEL` overrides both.
     pub refine_model: Option<String>,
-    /// Google Cloud project billed for the call. `None` falls back to
-    /// `GOOGLE_CLOUD_PROJECT` and then to the credentials' own
-    /// `quota_project_id`; `TUICR_VERTEX_PROJECT` overrides all three.
-    pub vertex_project: Option<String>,
-    /// Vertex region. `None` ships `global`; `TUICR_VERTEX_LOCATION` overrides
-    /// both.
-    pub vertex_location: Option<String>,
     /// Grouping feedback (`gd-26r.42`): the verdict prompt on `:send`/`:w` and
     /// the two mark toggles from `gd-26r.41`. Default on; `false` disables the
     /// whole mechanism — prompt and marks alike, per the ruling that a prompt
@@ -174,8 +167,6 @@ impl Default for GroupingConfig {
             refine_timeout_ms: DEFAULT_REFINE_TIMEOUT_MS,
             regroup_threshold: DEFAULT_REGROUP_THRESHOLD,
             refine_model: None,
-            vertex_project: None,
-            vertex_location: None,
             feedback: DEFAULT_GROUPING_FEEDBACK_ENABLED,
         }
     }
@@ -416,10 +407,13 @@ const GROUPING_KNOWN_KEYS: &[&str] = &[
     "refine_timeout_ms",
     "regroup_threshold",
     "refine_model",
-    "vertex_project",
-    "vertex_location",
     "feedback",
 ];
+
+/// Keys an older tuicr read, from when refine called Vertex AI directly. Named
+/// so a config that still carries them is told why they do nothing, rather
+/// than that they were never keys.
+const GROUPING_RETIRED_KEYS: &[&str] = &["vertex_project", "vertex_location"];
 
 const EXPORT_KNOWN_KEYS: &[&str] = &[
     "intro",
@@ -848,7 +842,11 @@ fn parse_grouping(value: &Value, warnings: &mut Vec<String>) -> Option<GroupingC
     };
 
     for key in table.keys() {
-        if !GROUPING_KNOWN_KEYS.contains(&key.as_str()) {
+        if GROUPING_RETIRED_KEYS.contains(&key.as_str()) {
+            warnings.push(format!(
+                "Warning: Config key 'grouping.{key}' is no longer used: refine calls Claude Code, not Vertex AI; ignoring"
+            ));
+        } else if !GROUPING_KNOWN_KEYS.contains(&key.as_str()) {
             warnings.push(format!(
                 "Warning: Unknown config key 'grouping.{key}', ignoring"
             ));
@@ -910,31 +908,23 @@ fn parse_grouping(value: &Value, warnings: &mut Vec<String>) -> Option<GroupingC
         }
     }
 
-    // A blank string is not "unset": it is a value that would build a URL with a
-    // hole in it, so it is refused where it was written rather than at the
-    // request. Each of these also comes from the environment, which wins, so a
-    // config naming one that a variable then overrides is not a mistake.
-    //
-    // What is kept is the trimmed value, not what was written. Every one of
-    // these becomes part of a URL, where a stray space is refused as an illegal
-    // character — reporting `" my-project"` as a bad project rather than
-    // silently using `my-project` is a puzzle nobody needs.
-    let mut name = |key: &str| -> Option<String> {
-        let value = read_section_string(table, "grouping", key, warnings)?;
+    // A blank string is not "unset": it would ask `claude` for a model with no
+    // name, so it is refused where it was written rather than at the call. The
+    // model also comes from the environment, which wins, so a config naming one
+    // that a variable then overrides is not a mistake. What is kept is the
+    // trimmed value, not what was written.
+    if let Some(value) = read_section_string(table, "grouping", "refine_model", warnings) {
         let value = value.trim();
         if value.is_empty() {
-            warnings.push(format!(
-                "Warning: Config key 'grouping.{key}' must not be empty; ignoring value"
-            ));
-            return None;
+            warnings.push(
+                "Warning: Config key 'grouping.refine_model' must not be empty; ignoring value"
+                    .to_string(),
+            );
+        } else {
+            cfg.refine_model = Some(value.to_string());
         }
-        Some(value.to_string())
-    };
-    cfg.refine_model = name("refine_model");
-    cfg.vertex_project = name("vertex_project");
-    cfg.vertex_location = name("vertex_location");
-    any_override |=
-        cfg.refine_model.is_some() || cfg.vertex_project.is_some() || cfg.vertex_location.is_some();
+    }
+    any_override |= cfg.refine_model.is_some();
 
     if any_override { Some(cfg) } else { None }
 }
@@ -2937,50 +2927,27 @@ scope_line = "no"
     }
 
     #[test]
-    fn should_store_vertex_settings_without_their_surrounding_space() {
-        // Stray space around a value is a typo, not part of the project id; it
-        // would otherwise reach the URL builder and be rejected there, far from
-        // the line that wrote it.
-        let cfg = parse_config(
-            "[grouping]\nvertex_project = \" my-project \"\nvertex_location = \"\tus-east5\\n\"\n",
-        )
-        .config
-        .expect("config should parse");
-        let grouping = cfg.grouping.expect("naming the arm alone sets the section");
-        assert_eq!(grouping.vertex_project.as_deref(), Some("my-project"));
-        assert_eq!(grouping.vertex_location.as_deref(), Some("us-east5"));
-    }
-
-    #[test]
-    fn should_read_the_vertex_arm_from_the_section() {
-        let cfg = parse_config(
-            "[grouping]\nrefine_model = \"gemini-3-flash-preview\"\n\
-             vertex_project = \"my-project\"\nvertex_location = \"us-east5\"\n",
-        )
-        .config
-        .expect("config should parse");
-        let grouping = cfg.grouping.expect("naming the arm alone sets the section");
-        assert_eq!(
-            grouping.refine_model.as_deref(),
-            Some("gemini-3-flash-preview")
-        );
-        assert_eq!(grouping.vertex_project.as_deref(), Some("my-project"));
-        assert_eq!(grouping.vertex_location.as_deref(), Some("us-east5"));
-        // Naming the arm does not turn refine on. Configuring which model would
+    fn should_store_the_model_without_its_surrounding_space() {
+        let cfg = parse_config("[grouping]\nrefine_model = \" claude-sonnet-4-5\\n\"\n")
+            .config
+            .expect("config should parse");
+        let grouping = cfg
+            .grouping
+            .expect("naming the model alone sets the section");
+        assert_eq!(grouping.refine_model.as_deref(), Some("claude-sonnet-4-5"));
+        // Naming the model does not turn refine on. Configuring which model would
         // answer is not asking for it to be called.
         assert!(!grouping.refine);
     }
 
     #[test]
-    fn should_reject_a_blank_vertex_setting() {
-        // Not "unset": a value that would build a URL with a hole in it, caught
-        // where it was written rather than at the request.
-        let outcome = parse_config("[grouping]\nrefine = true\nvertex_project = \"  \"\n");
+    fn should_reject_a_blank_model() {
+        let outcome = parse_config("[grouping]\nrefine = true\nrefine_model = \"  \"\n");
         assert!(
             outcome
                 .warnings
                 .iter()
-                .any(|warning| warning.contains("grouping.vertex_project")),
+                .any(|warning| warning.contains("grouping.refine_model")),
             "{:?}",
             outcome.warnings
         );
@@ -2989,7 +2956,29 @@ scope_line = "no"
             .expect("config should parse")
             .grouping
             .expect("refine = true still set the section");
-        assert!(grouping.vertex_project.is_none());
+        assert!(grouping.refine_model.is_none());
+    }
+
+    #[test]
+    fn should_say_why_the_old_vertex_keys_do_nothing() {
+        let outcome = parse_config(
+            "[grouping]\nrefine = true\nvertex_project = \"my-project\"\nvertex_location = \"global\"\n",
+        );
+        for key in ["vertex_project", "vertex_location"] {
+            let warning = outcome
+                .warnings
+                .iter()
+                .find(|warning| warning.contains(&format!("grouping.{key}")))
+                .unwrap_or_else(|| panic!("no warning for {key}: {:?}", outcome.warnings));
+            assert!(warning.contains("no longer used"), "{warning}");
+        }
+        assert!(
+            outcome
+                .config
+                .expect("config should parse")
+                .grouping
+                .is_some()
+        );
     }
 
     #[test]

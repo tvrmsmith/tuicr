@@ -27,6 +27,15 @@ use tuicr::grouping::changeset::{self, ChangeKind, ChangedFile, Changeset};
 
 const ORCA_FILES: &str = include_str!("fixtures/grouping/orca-971b16754.files");
 const ORCA_GROUPS: &str = include_str!("fixtures/grouping/orca-971b16754.groups");
+/// The first, filename-derived key. Every figure docs/GROUPING_PASSES.md
+/// published before the key was reworked was scored against it, so the tests
+/// that lock those figures still do; `fixtures()` scores against the current key.
+const ORCA_V1_GROUPS: &str = include_str!("fixtures/grouping/orca-971b16754.v1.groups");
+/// A second public fixture, a feature with distinct concerns rather than a
+/// mechanical rename: orca f1d85450, structured /clear and /compact, 74 files.
+const ORCA2_FILES: &str = include_str!("fixtures/grouping/orca-f1d85450.files");
+const ORCA2_GROUPS: &str = include_str!("fixtures/grouping/orca-f1d85450.groups");
+const ORCA2_FIXTURE: &str = "orca-f1d85450";
 /// A synthetic changeset with no ground truth, checked in so the passes that
 /// fire on nothing in fixture 1 are exercised without the private fixture.
 const FIRE_CHECK_FILES: &str = include_str!("fixtures/grouping/fire-check-synthetic.files");
@@ -38,7 +47,10 @@ const SECOND_FIXTURE: &str = "meridian-6c22fda02";
 const FIRE_CHECK_FIXTURE: &str = "meridian-097e2defa-10cc878df";
 
 fn orca() -> (Changeset, Partition) {
-    (Changeset::parse(ORCA_FILES), Partition::parse(ORCA_GROUPS))
+    (
+        Changeset::parse(ORCA_FILES),
+        Partition::parse(ORCA_V1_GROUPS),
+    )
 }
 
 /// The expected grouping *with* its declared reading order, for `gd-26r.22`'s
@@ -46,7 +58,7 @@ fn orca() -> (Changeset, Partition) {
 /// scorer is order-blind on purpose, so the order-aware view is an addition and
 /// no published F1 flows through different code because of it.
 fn orca_ordered() -> Ordered {
-    let (partition, order) = Partition::parse_with_order(ORCA_GROUPS);
+    let (partition, order) = Partition::parse_with_order(ORCA_V1_GROUPS);
     Ordered::new(partition, order)
 }
 
@@ -60,7 +72,10 @@ fn external_ordered(name: &str) -> Option<Ordered> {
 /// [`fixtures`] uses, so a report can look the order up per fixture.
 fn ordered_fixtures() -> BTreeMap<String, Ordered> {
     let mut out = BTreeMap::new();
-    out.insert(ORCA_FIXTURE.to_string(), orca_ordered());
+    let (partition, order) = Partition::parse_with_order(ORCA_GROUPS);
+    out.insert(ORCA_FIXTURE.to_string(), Ordered::new(partition, order));
+    let (partition, order) = Partition::parse_with_order(ORCA2_GROUPS);
+    out.insert(ORCA2_FIXTURE.to_string(), Ordered::new(partition, order));
     if let Some(ordered) = external_ordered(SECOND_FIXTURE) {
         out.insert(SECOND_FIXTURE.to_string(), ordered);
     }
@@ -213,6 +228,13 @@ fn fixture_is_well_formed() {
 }
 
 #[test]
+fn second_public_fixture_is_well_formed() {
+    let changeset = Changeset::parse(ORCA2_FILES);
+    assert_eq!(changeset.len(), 74, "orca f1d85450 changeset size");
+    assert_well_formed(ORCA2_FIXTURE, &changeset, &Partition::parse(ORCA2_GROUPS));
+}
+
+#[test]
 #[ignore = "needs $TUICR_GROUPING_FIXTURES"]
 fn second_fixture_is_well_formed() {
     let (changeset, expected) = require_external_fixture(SECOND_FIXTURE);
@@ -228,6 +250,15 @@ fn report() {
     let (changeset, expected) = orca();
     report_fixture("orca 971b16754 (161 files)", &changeset, &expected);
     report_order(&changeset, &orca_ordered());
+    report_fixture(
+        "orca f1d85450 (74 files)",
+        &Changeset::parse(ORCA2_FILES),
+        &Partition::parse(ORCA2_GROUPS),
+    );
+    report_order(
+        &Changeset::parse(ORCA2_FILES),
+        &ordered_fixtures()[ORCA2_FIXTURE],
+    );
 
     match external_fixture(SECOND_FIXTURE) {
         Some((changeset, expected)) => {
@@ -786,7 +817,7 @@ fn prompt_dir() -> PathBuf {
 /// Runs against the private fixture carry its paths in both prompt and answer,
 /// so they live beside it, outside the repo.
 fn run_dir(fixture: &str) -> PathBuf {
-    if fixture == ORCA_FIXTURE {
+    if fixture == ORCA_FIXTURE || fixture == ORCA2_FIXTURE {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/grouping/refine")
     } else {
         fixture_dir().join("refine")
@@ -3486,11 +3517,37 @@ fn assert_heuristic_beats_every_baseline(label: &str, changeset: &Changeset, exp
 /// the checked-in fixture on a machine without the private one — CI — so the
 /// fixture-2 half is `heuristic_beats_every_baseline_on_the_second_fixture`,
 /// `#[ignore]`d so libtest lists it as unrun rather than passing green.
+///
+/// Not on orca f1d85450, which is in the corpus because the heuristics lose
+/// there; `the_heuristics_lose_to_directories_on_the_feature_fixture` holds that.
 #[test]
 fn heuristic_beats_every_baseline_on_every_available_fixture() {
     for (label, changeset, expected) in fixtures() {
+        if label == ORCA2_FIXTURE {
+            continue;
+        }
         assert_heuristic_beats_every_baseline(&label, &changeset, &expected);
     }
+}
+
+/// On a feature split by concern rather than by file name, filename tokens
+/// lump the shared `agent-session` vocabulary together (one 31-file group) and
+/// the plain parent-directory baseline wins, 0.573 against 0.253. Locked so a
+/// pass that closes the gap has to say so here.
+#[test]
+fn the_heuristics_lose_to_directories_on_the_feature_fixture() {
+    let changeset = Changeset::parse(ORCA2_FILES);
+    let expected = Partition::parse(ORCA2_GROUPS);
+    let heuristic = passes::group(&changeset, GroupingConfig::default())
+        .partition()
+        .score_against(&expected);
+    let parent = passes::baseline::parent_directory(&changeset).score_against(&expected);
+    assert!(
+        (heuristic.f1 - 0.253).abs() < 0.005 && (parent.f1 - 0.573).abs() < 0.005,
+        "orca f1d85450 moved: heuristic {:.3}, parent-directory {:.3}",
+        heuristic.f1,
+        parent.f1
+    );
 }
 
 #[test]
@@ -3540,8 +3597,18 @@ fn directory_evidence_carries_the_second_fixture() {
 /// Every fixture available on this machine: the checked-in one always, the
 /// external one when its directory is present.
 fn fixtures() -> Vec<(String, Changeset, Partition)> {
-    let (changeset, expected) = orca();
-    let mut fixtures = vec![(ORCA_FIXTURE.to_string(), changeset, expected)];
+    let mut fixtures = vec![
+        (
+            ORCA_FIXTURE.to_string(),
+            Changeset::parse(ORCA_FILES),
+            Partition::parse(ORCA_GROUPS),
+        ),
+        (
+            ORCA2_FIXTURE.to_string(),
+            Changeset::parse(ORCA2_FILES),
+            Partition::parse(ORCA2_GROUPS),
+        ),
+    ];
     match external_fixture(SECOND_FIXTURE) {
         Some((changeset, expected)) => {
             fixtures.push((SECOND_FIXTURE.to_string(), changeset, expected))
@@ -3997,6 +4064,7 @@ fn within_ceiling() {
     for (label, ordered) in ordered_fixtures() {
         let changeset = match label.as_str() {
             ORCA_FIXTURE => Changeset::parse(ORCA_FILES),
+            ORCA2_FIXTURE => Changeset::parse(ORCA2_FILES),
             other => external_changeset(other).expect("listed by ordered_fixtures"),
         };
         println!("\n##### {label}");
