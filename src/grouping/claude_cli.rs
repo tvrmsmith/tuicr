@@ -22,8 +22,9 @@
 //! triple costs the slowest of three in wall clock. Determinism, the reason it
 //! was bought, is supplied instead by persisting the grouping.
 //!
-//! The shipped arm is the `opus` alias at **low** effort, so it follows whatever
-//! Claude Code maps Opus to rather than a pinned version. Effort is pinned with
+//! The shipped arm is the `sonnet` alias at **low** effort, so it follows
+//! whatever Claude Code maps Sonnet to rather than a pinned version. Sonnet 5.5
+//! matched Opus 5.5 on both public fixtures at about half the cost. Effort is pinned with
 //! no knob; the model is settable from `[grouping]` or the environment, because
 //! one machine may want another model or a pinned id.
 
@@ -36,7 +37,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 /// The default arm.
-pub const DEFAULT_MODEL: &str = "opus";
+pub const DEFAULT_MODEL: &str = "sonnet";
 
 /// The reasoning effort the call is pinned to, read by [`print_args`] so the
 /// value sent can never drift from the value the feedback log (`gd-26r.43`)
